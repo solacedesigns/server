@@ -13,6 +13,7 @@ from music_assistant.providers.airplay.constants import TVOS_APP_BUNDLE_ID
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
 from music_assistant.providers.airplay.dashboard import AirPlayDashboards
 from music_assistant.providers.airplay.player import GenericAirPlayPlayer
+from tests.common import scheduled_call
 
 PLAYER_ID = "ap1234567890ab"
 
@@ -22,7 +23,8 @@ def _make_dashboards() -> AirPlayDashboards:
     provider = MagicMock()
     provider.domain = "airplay"
     provider.translation_owner = "provider.airplay"
-    provider.mass.players.get_player.return_value = None
+    provider.mass.players.get_protocol.return_value = None
+    provider.get_protocol = lambda pid: provider.mass.players.get_protocol(pid)
     provider.mass.dashboard.register_dashboard_handler.return_value = MagicMock()
     return AirPlayDashboards(provider)
 
@@ -40,7 +42,7 @@ def _make_player(
 ) -> MagicMock:
     """Build a control-player mock with configurable dashboard-eligibility state."""
     player = MagicMock(spec=AirPlayControlPlayer)
-    player.player_id = player_id
+    player.protocol_id = player_id
     player.display_name = display_name
     player.available = available
     player.enabled = enabled
@@ -80,7 +82,7 @@ async def test_eligibility_matrix(kwargs: dict[str, object], eligible: bool) -> 
     """Only an enabled, available, Companion-connected Apple TV with the app is exposed."""
     dashboards = _make_dashboards()
     player = _make_player(**kwargs)  # type: ignore[arg-type]
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
 
     await dashboards._async_reconcile(PLAYER_ID)
 
@@ -90,7 +92,7 @@ async def test_eligibility_matrix(kwargs: dict[str, object], eligible: bool) -> 
 async def test_protocol_player_is_ineligible() -> None:
     """A non-control (PROTOCOL) AirPlay player is never a dashboard endpoint."""
     dashboards = _make_dashboards()
-    dashboards.mass.players.get_player.return_value = MagicMock(  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = MagicMock(  # type: ignore[attr-defined]
         spec=GenericAirPlayPlayer
     )
 
@@ -102,7 +104,7 @@ async def test_protocol_player_is_ineligible() -> None:
 async def test_missing_player_is_ineligible() -> None:
     """Reconciling a player that no longer exists drops any registration."""
     dashboards = _make_dashboards()
-    dashboards.mass.players.get_player.return_value = None  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = None  # type: ignore[attr-defined]
 
     await dashboards._async_reconcile(PLAYER_ID)
 
@@ -116,7 +118,7 @@ async def test_eligible_player_registers_once() -> None:
     """An eligible Apple TV registers exactly one dashboard endpoint."""
     dashboards = _make_dashboards()
     player = _make_player(display_name="Living Room")
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
 
     await dashboards._async_reconcile(PLAYER_ID)
 
@@ -139,7 +141,7 @@ async def test_availability_loss_unregisters() -> None:
     player = _make_player()
     unregister = MagicMock()
     dashboards.mass.dashboard.register_dashboard_handler.return_value = unregister  # type: ignore[attr-defined]
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     await dashboards._async_reconcile(PLAYER_ID)
     assert PLAYER_ID in dashboards._unregister_callbacks
 
@@ -156,7 +158,7 @@ async def test_unregister_calls_callback_and_clears_state() -> None:
     player = _make_player()
     unregister = MagicMock()
     dashboards.mass.dashboard.register_dashboard_handler.return_value = unregister  # type: ignore[attr-defined]
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     await dashboards._async_reconcile(PLAYER_ID)
 
     dashboards.unregister(PLAYER_ID)
@@ -173,7 +175,7 @@ async def test_unload_unregisters_all_endpoints() -> None:
     player = _make_player()
     unregister = MagicMock()
     dashboards.mass.dashboard.register_dashboard_handler.return_value = unregister  # type: ignore[attr-defined]
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     await dashboards._async_reconcile(PLAYER_ID)
 
     await dashboards.unload()
@@ -189,7 +191,7 @@ async def test_app_list_refetched_on_companion_reconnect() -> None:
     """The installed-app cache is reused between reconciles but refreshed on a reconnect."""
     dashboards = _make_dashboards()
     player = _make_player()
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
 
     await dashboards._async_reconcile(PLAYER_ID)
     assert player.async_list_installed_app_ids.await_count == 1
@@ -221,7 +223,7 @@ def test_setup_player_wires_companion_callback() -> None:
 
     with patch.object(dashboards, "reconcile") as mock_reconcile:
         dashboards.setup_player(player)
-        mock_reconcile.assert_called_once_with(player.player_id)
+        mock_reconcile.assert_called_once_with(player.protocol_id)
         # the wired callback triggers a further reconcile
         assert player.on_companion_state_change is not None
         player.on_companion_state_change()
@@ -237,8 +239,9 @@ def test_reconcile_schedules_background_task() -> None:
     create_task = dashboards.mass.create_task
     create_task.assert_called_once()  # type: ignore[attr-defined]
     args, kwargs = create_task.call_args  # type: ignore[attr-defined]
-    assert args[0] == dashboards._async_reconcile
-    assert args[1] == PLAYER_ID
+    name, arguments = scheduled_call(args[0])
+    assert name.endswith("_async_reconcile")
+    assert arguments["player_id"] == PLAYER_ID
     assert kwargs["abort_existing"] is True
 
 
@@ -249,7 +252,7 @@ async def test_on_show_builds_contract_launch_uri() -> None:
     """on_show resolves the local url and launches the exact contract launch URI."""
     dashboards = _make_dashboards()
     player = _make_player(player_id=PLAYER_ID, display_name="Living Room")
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     target = (
         "http://192.168.1.10:8095/?dashboard=ABC123&path=%2Fnow-playing%3Fplayer%3Dap1234567890ab"
     )
@@ -258,7 +261,7 @@ async def test_on_show_builds_contract_launch_uri() -> None:
     await dashboards._on_show(PLAYER_ID, DashboardType.NOW_PLAYING, PLAYER_ID)
 
     dashboards.mass.dashboard.resolve_dashboard_url.assert_awaited_once_with(
-        DashboardType.NOW_PLAYING, PLAYER_ID, prefer_local=True
+        DashboardType.NOW_PLAYING, PLAYER_ID, dashboard_id=f"airplay_{PLAYER_ID}", prefer_local=True
     )
     expected = (
         "musicassistant://dashboard/show?v=1&type=now_playing"
@@ -271,37 +274,41 @@ async def test_on_show_builds_contract_launch_uri() -> None:
 
 async def test_on_show_party_launch_uri_needs_no_player() -> None:
     """A dashboard that is not player-scoped launches through the real controller route."""
-    controller = DashboardController.__new__(DashboardController)
-    controller.mass = MagicMock()
-    controller.mass.webserver.base_url = "http://192.168.1.10:8095"
-    controller.logger = MagicMock()
-    controller._dashboards = {}
-    controller._sessions = {}
+    mass = MagicMock()
+    mass.config.get_raw_core_config_value.return_value = "INFO"
+    mass.webserver.base_url = "http://192.168.1.10:8095"
+    controller = DashboardController(mass)
 
     dashboards = _make_dashboards()
     dashboards.mass.dashboard = controller
     player = _make_player()
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     dashboards._register(player)
     dashboard_id = f"airplay_{PLAYER_ID}"
 
-    with patch.object(DashboardController, "_get_dashboard_code", AsyncMock(return_value="ABC123")):
+    with (
+        patch.object(DashboardController, "_get_dashboard_code", AsyncMock(return_value="ABC123")),
+        patch("secrets.token_urlsafe", return_value="KEY"),
+    ):
         await controller.show_dashboard(dashboard_id, DashboardType.PARTY)
 
     expected = (
         "musicassistant://dashboard/show?v=1&type=party"
-        "&target=http%3A%2F%2F192.168.1.10%3A8095%3Fdashboard%3DABC123%26path%3D%252Fparty"
+        "&target=http%3A%2F%2F192.168.1.10%3A8095%3Fdashboard%3DABC123"
+        f"%26path%3D%252Fparty%253Fdashboard_id%253D{dashboard_id}%2526viewer_key%253DKEY"
         f"&dashboard_id={dashboard_id}"
     )
     player.async_launch_app.assert_awaited_once_with(expected)
-    assert controller._sessions[dashboard_id].player_id is None
+    (session,) = await controller.get_dashboard_sessions()
+    assert session.dashboard_id == dashboard_id
+    assert session.player_id is None
 
 
 async def test_on_show_wakes_before_launching() -> None:
     """on_show wakes the device before launching the app."""
     dashboards = _make_dashboards()
     player = _make_player()
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     dashboards.mass.dashboard.resolve_dashboard_url = AsyncMock(  # type: ignore[method-assign]
         return_value="http://192.168.1.10:8095/?dashboard=ABC123&path=%2Fnow-playing%3Fplayer%3Dap"
     )
@@ -319,7 +326,7 @@ async def test_on_show_launch_failure_raises_player_unavailable() -> None:
     dashboards = _make_dashboards()
     player = _make_player(display_name="Living Room")
     player.async_launch_app = AsyncMock(side_effect=PlayerCommandFailed("boom"))
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     dashboards.mass.dashboard.resolve_dashboard_url = AsyncMock(  # type: ignore[method-assign]
         return_value="http://192.168.1.10:8095/?dashboard=ABC123&path=%2Fnow-playing%3Fplayer%3Dap"
     )
@@ -335,7 +342,7 @@ async def test_on_show_launch_failure_raises_player_unavailable() -> None:
 async def test_on_show_missing_player_raises() -> None:
     """on_show for a player that vanished raises PlayerUnavailableError."""
     dashboards = _make_dashboards()
-    dashboards.mass.players.get_player.return_value = None  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = None  # type: ignore[attr-defined]
 
     with pytest.raises(PlayerUnavailableError):
         await dashboards._on_show(PLAYER_ID, DashboardType.NOW_PLAYING, PLAYER_ID)
@@ -345,22 +352,20 @@ async def test_on_hide_performs_no_device_action() -> None:
     """Hide is session-driven: the adapter performs no Companion action."""
     dashboards = _make_dashboards()
     player = _make_player()
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
 
     await dashboards._on_hide(PLAYER_ID)
 
-    dashboards.mass.players.get_player.assert_not_called()  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.assert_not_called()  # type: ignore[attr-defined]
     player.wake.assert_not_awaited()
     player.async_launch_app.assert_not_awaited()
 
 
 async def test_launch_failure_leaves_no_controller_session() -> None:
     """A launch failure propagates through the real controller without leaving a session."""
-    controller = DashboardController.__new__(DashboardController)
-    controller.mass = MagicMock()
-    controller.logger = MagicMock()
-    controller._dashboards = {}
-    controller._sessions = {}
+    mass = MagicMock()
+    mass.config.get_raw_core_config_value.return_value = "INFO"
+    controller = DashboardController(mass)
     controller.resolve_dashboard_url = AsyncMock(  # type: ignore[method-assign]
         return_value="http://192.168.1.10:8095/?dashboard=ABC123&path=%2Fnow-playing%3Fplayer%3Dap"
     )
@@ -369,7 +374,7 @@ async def test_launch_failure_leaves_no_controller_session() -> None:
     dashboards.mass.dashboard = controller
     player = _make_player()
     player.async_launch_app = AsyncMock(side_effect=PlayerCommandFailed("boom"))
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
     dashboards._register(player)
     dashboard_id = f"airplay_{PLAYER_ID}"
     assert dashboard_id in controller._dashboards
@@ -379,14 +384,14 @@ async def test_launch_failure_leaves_no_controller_session() -> None:
             dashboard_id, DashboardType.NOW_PLAYING, player_id=PLAYER_ID
         )
 
-    assert dashboard_id not in controller._sessions
+    assert await controller.get_dashboard_sessions() == []
 
 
 async def test_reconcile_after_unload_does_not_register() -> None:
     """A provider unload during the eligibility await must not resurrect an endpoint."""
     dashboards = _make_dashboards()
     player = _make_player()
-    dashboards.mass.players.get_player.return_value = player  # type: ignore[attr-defined]
+    dashboards.mass.players.get_protocol.return_value = player  # type: ignore[attr-defined]
 
     async def _eligible_then_unload(_player: AirPlayControlPlayer) -> bool:
         dashboards._unloaded = True

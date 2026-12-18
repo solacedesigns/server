@@ -31,6 +31,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+from aiohttp import ClientTimeout
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
@@ -48,6 +49,7 @@ from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
 )
+from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.scrobbler import (
     CONF_SCROBBLE_PLAYERS,
     ScrobblerConfig,
@@ -87,7 +89,7 @@ if TYPE_CHECKING:
     from music_assistant.providers.hass import HomeAssistantProvider
 
 CONF_ENDPOINT = "endpoint"
-CONF_TOKEN = "_token"
+CONF_TOKEN = "_token"  # noqa: S105 - configuration key
 CONF_HOME_PLACE = "home_place_name"
 CONF_WEATHER_ENTITY = "weather_entity"
 CONF_EXCLUDED_PLAYERS = "exclude_players"
@@ -115,6 +117,7 @@ class MarksRequestError(RuntimeError):
     """An error returned by the machine-authenticated LHS marks bridge."""
 
     def __init__(self, status: int, message: str) -> None:
+        """Initialize a failed marks request."""
         super().__init__(message)
         self.status = status
 
@@ -156,9 +159,7 @@ AMBIENT_SESSION_UPDATE_THRESHOLDS_S = tuple(
     )
 )
 PODCAST_SESSION_MIN_S = 10 * 60
-PODCAST_SESSION_UPDATE_THRESHOLDS_S = tuple(
-    minutes * 60 for minutes in (30, 60, 90, 120, 180, 240)
-)
+PODCAST_SESSION_UPDATE_THRESHOLDS_S = tuple(minutes * 60 for minutes in (30, 60, 90, 120, 180, 240))
 
 # Keys this provider owns inside StreamDetails.data, namespaced because the
 # dict is shared with Music Assistant's own in-band title handoff.
@@ -170,7 +171,7 @@ LAST_VERBATIM_KEY = "listening_habits_verbatim_title"
 LAST_RADIO_PLAY_REF_KEY = "listening_habits_radio_play_ref"
 ACTIVE_RADIO_PLAY_KEY = "listening_habits_active_radio_play"
 
-SUPPORTED_FEATURES: set[ProviderFeature] = set()
+SUPPORTED_FEATURES: set[ProviderFeature] = {ProviderFeature.SCROBBLE}
 
 # Radio, podcast episodes, audiobooks and ambient sounds are listens too.
 SUPPORTED_MEDIA_TYPES = frozenset(
@@ -232,7 +233,7 @@ class ListeningHabitsProvider(PluginProvider):
         self._unregister_stats: Callable[[], None] | None = None
         self._unregister_marks: list[Callable[[], None]] = []
         self._logged_total = 0
-        self._session_started_at = int(datetime.now(UTC).timestamp())
+        self._session_started_at = int(utc().timestamp())
         self._server_status_cache: tuple[float, dict[str, Any]] | None = None
         self._failed_total = 0
         self._last_result: str | None = None
@@ -291,7 +292,7 @@ class ListeningHabitsProvider(PluginProvider):
             try:
                 states = await hass.get_states(domains={"weather"})
                 weather_entities = [state["entity_id"] for state in states]
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
                 self.logger.debug("Could not discover HA weather entities: %s", err)
         entries.append(
             ConfigEntry(
@@ -311,10 +312,12 @@ class ListeningHabitsProvider(PluginProvider):
         self._token = str(self.get_setup_value(CONF_TOKEN) or "").strip()
         self._home_place = str(self.get_setup_value(CONF_HOME_PLACE) or "").strip() or None
         self._weather_entity = str(self.config.get_value(CONF_WEATHER_ENTITY) or "").strip()
-        self._excluded_player_ids = {
-            str(player_id)
-            for player_id in self.config.get_value(CONF_EXCLUDED_PLAYERS, []) or []
-        }
+        excluded_players = self.config.get_value(CONF_EXCLUDED_PLAYERS, [])
+        self._excluded_player_ids = (
+            {str(player_id) for player_id in excluded_players}
+            if isinstance(excluded_players, list)
+            else set()
+        )
         self._scrobbler_config = ScrobblerConfig.create_from_config(self.config)
         self._backlog = DurableQueue(
             os.path.join(self.mass.storage_path, "listening_habits_queue.jsonl"),
@@ -324,10 +327,6 @@ class ListeningHabitsProvider(PluginProvider):
             self.mass.storage_path, "listening_habits_podcast_sessions.json"
         )
         await asyncio.to_thread(self._load_podcast_sessions)
-
-    def _is_player_excluded(self, player_id: str | None) -> bool:
-        """Return whether the player is opted out of Listening Habits logging."""
-        return bool(player_id and player_id in getattr(self, "_excluded_player_ids", set()))
 
     async def loaded_in_mass(self) -> None:
         """Subscribe to playback events once the provider is live."""
@@ -339,9 +338,6 @@ class ListeningHabitsProvider(PluginProvider):
         self._on_unload.append(self.mass.subscribe(self._on_queue_updated, EventType.QUEUE_UPDATED))
         self._on_unload.append(
             self.mass.subscribe(self._on_queue_time_updated, EventType.QUEUE_TIME_UPDATED)
-        )
-        self._on_unload.append(
-            self.mass.subscribe(self._on_media_item_played, EventType.MEDIA_ITEM_PLAYED)
         )
         self._retry_task = self.mass.create_task(self._retry_loop())
         # required_scope=None -> any authenticated user. This only reads back
@@ -387,6 +383,287 @@ class ListeningHabitsProvider(PluginProvider):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._retry_task
 
+    async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
+        """Handle playback progress and log eligible media items."""
+        if not hasattr(self, "_backlog") or self.unloading:
+            return
+        # MA sends periodic progress reports as well as completion reports.
+        # Keep filter decisions visible so an excluded play is distinguishable
+        # from a progress event that never arrived.
+        self.logger.debug(
+            "played event: %s - %s (%s, fully_played=%s, is_playing=%s, player=%s)",
+            report.artist,
+            report.name,
+            report.media_type,
+            report.fully_played,
+            report.is_playing,
+            report.player_id,
+        )
+
+        if report.media_type not in SUPPORTED_MEDIA_TYPES:
+            self.logger.debug("skipped: unsupported media type %s", report.media_type)
+            return
+        cfg = self._scrobbler_config
+        if cfg.mass_userids and report.userid not in cfg.mass_userids:
+            self.logger.debug("skipped: user %s not in configured users", report.userid)
+            return
+        if self._is_player_excluded(report.player_id):
+            self.logger.debug("skipped: player %s is excluded", report.player_id)
+            return
+
+        if report.media_type is MediaType.SOUND_EFFECT:
+            await self._handle_ambient_report(report)
+            return
+
+        if report.media_type is MediaType.AUDIOBOOK:
+            await self._log_completed_audiobook_chapters(report)
+
+        if report.media_type is MediaType.PODCAST_EPISODE:
+            await self._handle_podcast_report(report)
+            return
+
+        if report.media_type is MediaType.RADIO:
+            queue = self.mass.player_queues.get(str(report.player_id or ""))
+            if queue is not None:
+                self._observe_song(str(report.player_id or ""), queue)
+            return
+
+        if report.media_type is MediaType.TRACK:
+            session = self._song_session_for_report(report)
+            if session is None:
+                return
+            session["song_report"] = report
+            listen = session.get("song_listen")
+            if listen is not None:
+                listen.observe(
+                    float(report.seconds_played or 0), report.is_playing, time.monotonic()
+                )
+            await self._log_track_play(report, session)
+            queue = self.mass.player_queues.get(str(report.player_id or ""))
+            current = getattr(queue, "current_item", None) if queue else None
+            if not report.is_playing and (
+                current is None
+                or str(getattr(current, "queue_item_id", "")) != session.get("queue_item_id")
+                or getattr(queue, "state", None) is PlaybackState.IDLE
+            ):
+                key = (str(report.player_id or ""), str(report.uri))
+                refs = self._play_refs.get(key, [])
+                if session in refs:
+                    refs.remove(session)
+                if not refs:
+                    self._play_refs.pop(key, None)
+            return
+
+        if not self._should_log(report):
+            self.logger.debug(
+                "skipped: %s (fully_played=%s, is_playing=%s)",
+                report.uri,
+                report.fully_played,
+                report.is_playing,
+            )
+            return
+
+        client_ref = self._take_play_ref(report)
+        payload = (
+            self._build_payload(report, client_ref=client_ref)
+            if client_ref
+            else self._build_payload(report)
+        )
+        payload.update(await self._weather_snapshot())
+        if await self._push(payload):
+            # Opportunistic drain: a push that just succeeded is good evidence
+            # the server is reachable again.
+            await self._backlog.drain(self._push)
+        else:
+            await self._backlog.append(payload)
+
+    async def get_status(self) -> dict[str, Any]:
+        """
+        Report ingest health, for the frontend's Now Playing indicator.
+
+        Reports the logging policy and submission health, not the current
+        song. Now Playing metadata remains independent of log qualification.
+
+        Never returns the token, only whether one is set.
+        """
+        weather = await self._weather_snapshot()
+        session = await self._server_session_status()
+        return {
+            "configured": bool(self._endpoint and self._token),
+            "song_log_after_s": SONG_LOG_THRESHOLD_S,
+            "endpoint": self._endpoint or None,
+            "healthy": self._last_result in (None, "ok"),
+            "backlog": await self._backlog.depth(),
+            "logged_total": session["logged_total"],
+            "failed_total": self._failed_total,
+            "last_result": self._last_result,
+            "last_error": self._last_error,
+            "last_logged": session.get("last_logged"),
+            "weather": weather or None,
+            "weather_entity": self._weather_entity or None,
+            "weather_source": self._weather_source,
+        }
+
+    async def get_marks(
+        self,
+        artist: str,
+        title: str,
+        player_id: str | None = None,
+        queue_item_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the LHS marks for the song currently shown by MA."""
+        client_ref = self._current_client_ref(player_id, queue_item_id)
+        memory_ref = self._current_memory_ref(player_id, queue_item_id)
+        result = await self._marks_request(
+            "GET",
+            params={
+                "artist": artist,
+                "title": title,
+                "client_ref": client_ref,
+            },
+        )
+        if memory_ref:
+            # The row may not exist until the provider receives the completed
+            # play. It is still a valid current-play target, so let the UI
+            # offer memory and let _flush_pending_mark finish it after ingest.
+            result["memory_available"] = True
+            pending = getattr(self, "_pending_marks", {}).get(memory_ref)
+            if pending is not None:
+                result["memory"] = bool(pending["wanted"])
+                result["memory_pending"] = True
+        return result
+
+    async def set_mark(
+        self,
+        artist: str,
+        title: str,
+        kind: str,
+        wanted: bool,
+        player_id: str | None = None,
+        queue_item_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Set one LHS mark, preserving memory's exact-play identity."""
+        clean_kind = kind.strip().lower()
+        client_ref = self._current_client_ref(player_id, queue_item_id)
+        memory_ref = self._current_memory_ref(player_id, queue_item_id)
+        if clean_kind == "memory" and not memory_ref:
+            raise ValueError("This play is not available to mark as a memory yet")
+        if clean_kind == "memory":
+            assert memory_ref is not None
+        request_ref = memory_ref if clean_kind == "memory" else client_ref
+        body = {
+            "artist": artist,
+            "title": title,
+            "kind": clean_kind,
+            "wanted": wanted,
+            "client_ref": request_ref,
+        }
+        try:
+            result = await self._marks_request("POST", body=body)
+        except MarksRequestError as err:
+            # The completion event has not reached LHS yet. Keep the user's
+            # explicit choice in MA memory and apply it immediately after the
+            # normal ingest succeeds.
+            if clean_kind == "memory" and memory_ref and getattr(err, "status", None) == 404:
+                if wanted:
+                    self._pending_marks[memory_ref] = {
+                        "artist": artist,
+                        "title": title,
+                        "kind": "memory",
+                        "wanted": True,
+                    }
+                else:
+                    self._pending_marks.pop(memory_ref, None)
+                result = await self._marks_request(
+                    "GET",
+                    params={
+                        "artist": artist,
+                        "title": title,
+                        "client_ref": memory_ref,
+                    },
+                )
+                result["memory"] = bool(wanted)
+                result["memory_available"] = True
+                result["memory_pending"] = bool(wanted)
+            else:
+                raise
+        return result
+
+    async def get_stats(
+        self,
+        kind: str,
+        artist: str | None = None,
+        title: str | None = None,
+        album: str | None = None,
+        station: str | None = None,
+    ) -> dict[str, Any]:
+        """Return first/last/count stats for an MA detail-page entity."""
+        clean_kind = str(kind or "").strip().lower()
+        if clean_kind not in {"track", "album", "artist", "radio"}:
+            raise ValueError("stats kind must be track, album, artist, or radio")
+        params: dict[str, str] = {"kind": clean_kind}
+        if clean_kind == "radio":
+            if not station or not str(station).strip():
+                raise ValueError("radio stats need a station")
+            params["source_name"] = str(station).strip()
+        else:
+            if not artist or not str(artist).strip():
+                raise ValueError(f"{clean_kind} stats need an artist")
+            params["artist"] = str(artist).strip()
+            if clean_kind == "track":
+                if not title or not str(title).strip():
+                    raise ValueError("track stats need a title")
+                params["title"] = str(title).strip()
+            elif clean_kind == "album":
+                if not album or not str(album).strip():
+                    raise ValueError("album stats need an album")
+                params["album"] = str(album).strip()
+        return await self._stats_request(params)
+
+    async def get_on_air(self, station: str | None = None) -> dict[str, Any] | None:
+        """
+        Report who is presenting on a live station right now, or None.
+
+        Exists because MA has nowhere to get this. A station's show and DJ are
+        not in the stream: ICY metadata carries the song and nothing else, and
+        StreamMetadata.description -- the field built for exactly this -- is
+        populated by only a couple of providers, none of which serve this
+        station. The log server already scrapes the station's schedule page to
+        attribute logged plays, so this asks it rather than growing a second
+        scraper here that could disagree with the first.
+
+        `station` is the station name as the player reports it, not a slug;
+        resolving it is this provider's job, not the caller's.
+        """
+        slug = on_air_station_slug(station)
+        if not slug or not self._endpoint or not self._token:
+            return None
+        now = utc().timestamp()
+        if (cached := self._on_air_cache.get(slug)) and cached[0] > now:
+            return cached[1]
+        try:
+            async with self.mass.http_session.get(
+                on_air_url(self._endpoint, slug),
+                headers={"Authorization": f"Bearer {self._token}"},
+                timeout=ClientTimeout(total=ON_AIR_TIMEOUT_S),
+            ) as response:
+                if response.status >= 400:
+                    self.logger.debug("on-air lookup for %s returned %s", slug, response.status)
+                    return None
+                block = self._as_on_air(await response.json())
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
+            # Nobody's listening is harmed by not knowing who the DJ is, so a
+            # failure here is debug-level and simply uncached: the next poll
+            # gets a fresh try rather than inheriting a shrugged-off answer.
+            self.logger.debug("on-air lookup for %s failed: %s", slug, err)
+            return None
+        self._on_air_cache[slug] = (now + self._on_air_ttl(block, now), block)
+        return block
+
+    def _is_player_excluded(self, player_id: str | None) -> bool:
+        """Return whether the player is opted out of Listening Habits logging."""
+        return bool(player_id and player_id in getattr(self, "_excluded_player_ids", set()))
+
     # ------------------------------------------------------------------
     # events
     # ------------------------------------------------------------------
@@ -398,18 +675,21 @@ class ListeningHabitsProvider(PluginProvider):
         See QualityCache: by the time MEDIA_ITEM_PLAYED fires for a track,
         the queue has usually already moved on to the next one.
         """
+        if event.object_id is None:
+            return
         queue = self.mass.player_queues.get(event.object_id)
         if queue is None or (item := queue.current_item) is None:
             return
         if item.media_item and item.streamdetails:
             self._quality.remember(item.media_item.uri, item.streamdetails)
-        self._remember_current_play(event.object_id, item, elapsed=queue.elapsed_time)
+        player_id = self.mass.player_queues.player_id_for(str(event.object_id))
+        self._remember_current_play(player_id, item, elapsed=queue.elapsed_time)
         self._claim_stream_metadata(item)
-        self._observe_song(str(event.object_id), queue)
+        self._observe_song(player_id, queue)
 
     def _on_queue_time_updated(self, event: MassEvent) -> None:
         """Notice a restarted/repeated queue item before it gets logged."""
-        queue_id = str(event.object_id)
+        queue_id = self.mass.player_queues.player_id_for(str(event.object_id))
         queue = self.mass.player_queues.get(queue_id)
         if queue is None or (item := queue.current_item) is None:
             return
@@ -468,10 +748,7 @@ class ListeningHabitsProvider(PluginProvider):
         meta = details.stream_metadata
         play = data.get(ACTIVE_RADIO_PLAY_KEY)
         if data.get(STATION_SLUG_KEY):
-            if (
-                not play
-                or data.get(LAST_MATCHED_KEY) != data.get(STREAMDETAILS_INBAND_TITLE_KEY)
-            ):
+            if not play or data.get(LAST_MATCHED_KEY) != data.get(STREAMDETAILS_INBAND_TITLE_KEY):
                 session.pop("radio_listen", None)
                 session.pop("radio_identity", None)
                 return
@@ -726,14 +1003,15 @@ class ListeningHabitsProvider(PluginProvider):
         )
         await self._log_radio_play(streamdetails, play, station_slug=str(slug))
 
-    async def _log_radio_play(
+    async def _log_radio_play(  # noqa: PLR0915
         self,
         streamdetails: StreamDetails,
         play: Mapping[str, Any],
         *,
         station_slug: str,
     ) -> None:
-        """Log the station-feed song currently named by an ICY stream.
+        """
+        Log the station-feed song currently named by an ICY stream.
 
         :param streamdetails: The active stream carrying the matched title.
         :param play: The exact station-feed entry matched to that title.
@@ -741,14 +1019,13 @@ class ListeningHabitsProvider(PluginProvider):
         """
         data = streamdetails.data or {}
         queue_id = str(
-            getattr(streamdetails, "queue_id", None)
-            or data.get(STATION_QUEUE_ID_KEY)
-            or ""
+            getattr(streamdetails, "queue_id", None) or data.get(STATION_QUEUE_ID_KEY) or ""
         )
         if not queue_id:
             self.logger.debug("Cannot log radio play without a queue id: %s", play)
             return
 
+        queue_id = self.mass.player_queues.player_id_for(queue_id)
         queue = self.mass.player_queues.get(queue_id)
         queue_item = getattr(queue, "current_item", None) if queue else None
         if (
@@ -767,10 +1044,9 @@ class ListeningHabitsProvider(PluginProvider):
             return
 
         client_ref = station_play_client_ref(station_slug, play)
-        if (
-            not data.get(STREAMDETAILS_INBAND_TITLE_KEY)
-            or data.get(STREAMDETAILS_INBAND_TITLE_KEY) != data.get(LAST_MATCHED_KEY)
-        ):
+        if not data.get(STREAMDETAILS_INBAND_TITLE_KEY) or data.get(
+            STREAMDETAILS_INBAND_TITLE_KEY
+        ) != data.get(LAST_MATCHED_KEY):
             return
         self._observe_song(queue_id, queue, wake=False)
         session = getattr(self, "_current_plays", {}).get(queue_id)
@@ -805,7 +1081,7 @@ class ListeningHabitsProvider(PluginProvider):
                 return
             try:
                 played_at = datetime.fromtimestamp(float(raw_played_at), tz=UTC)
-            except (TypeError, ValueError, OSError):
+            except TypeError, ValueError, OSError:
                 self.logger.warning("Skipping radio play with invalid timestamp: %s", play)
                 return
 
@@ -819,7 +1095,7 @@ class ListeningHabitsProvider(PluginProvider):
             duration_raw = play.get("duration_s")
             try:
                 duration_s = int(duration_raw) if duration_raw else None
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 duration_s = None
 
             # Reuse the normal payload builder so radio rows retain the same
@@ -881,7 +1157,7 @@ class ListeningHabitsProvider(PluginProvider):
         being unreachable for one call is no reason to forget a song that is
         still playing.
         """
-        now = datetime.now(UTC).timestamp()
+        now = utc().timestamp()
         cached = self._playlist_cache.get(slug)
         if cached and cached[0] > now:
             return cached[1]
@@ -891,13 +1167,13 @@ class ListeningHabitsProvider(PluginProvider):
             async with self.mass.http_session.get(
                 station_playlist_url(self._endpoint, slug),
                 headers={"Authorization": f"Bearer {self._token}"},
-                timeout=PLAYLIST_TIMEOUT_S,
+                timeout=ClientTimeout(total=PLAYLIST_TIMEOUT_S),
             ) as response:
                 if response.status >= 400:
                     self.logger.debug("playlist lookup for %s returned %s", slug, response.status)
                     return cached[1] if cached else []
                 payload = await response.json()
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
             # Same posture as the on-air lookup: a missing album name harms
             # nobody's listening, so this is debug-level and simply reuses
             # whatever was last known.
@@ -937,97 +1213,6 @@ class ListeningHabitsProvider(PluginProvider):
         if not report.fully_played and self._last_counted.get(key) == report.uri:
             del self._last_counted[key]
         return False
-
-    async def _on_media_item_played(self, event: MassEvent) -> None:
-        """Handle playback progress and log eligible media items."""
-        report: MediaItemPlaybackProgressReport = event.data
-        # MA sends periodic progress reports as well as completion reports.
-        # Keep filter decisions visible so an excluded play is distinguishable
-        # from a progress event that never arrived.
-        self.logger.debug(
-            "played event: %s - %s (%s, fully_played=%s, is_playing=%s, player=%s)",
-            report.artist,
-            report.name,
-            report.media_type,
-            report.fully_played,
-            report.is_playing,
-            report.player_id,
-        )
-
-        if report.media_type not in SUPPORTED_MEDIA_TYPES:
-            self.logger.debug("skipped: unsupported media type %s", report.media_type)
-            return
-        cfg = self._scrobbler_config
-        if cfg.mass_userids and report.userid not in cfg.mass_userids:
-            self.logger.debug("skipped: user %s not in configured users", report.userid)
-            return
-        if self._is_player_excluded(report.player_id):
-            self.logger.debug("skipped: player %s is excluded", report.player_id)
-            return
-
-        if report.media_type is MediaType.SOUND_EFFECT:
-            await self._handle_ambient_report(report)
-            return
-
-        if report.media_type is MediaType.AUDIOBOOK:
-            await self._log_completed_audiobook_chapters(report)
-
-        if report.media_type is MediaType.PODCAST_EPISODE:
-            await self._handle_podcast_report(report)
-            return
-
-        if report.media_type is MediaType.RADIO:
-            queue = self.mass.player_queues.get(str(report.player_id or ""))
-            if queue is not None:
-                self._observe_song(str(report.player_id or ""), queue)
-            return
-
-        if report.media_type is MediaType.TRACK:
-            session = self._song_session_for_report(report)
-            if session is None:
-                return
-            session["song_report"] = report
-            listen = session.get("song_listen")
-            if listen is not None:
-                listen.observe(float(report.seconds_played or 0), report.is_playing, time.monotonic())
-            await self._log_track_play(report, session)
-            queue = self.mass.player_queues.get(str(report.player_id or ""))
-            current = getattr(queue, "current_item", None) if queue else None
-            if not report.is_playing and (
-                current is None
-                or str(getattr(current, "queue_item_id", "")) != session.get("queue_item_id")
-                or getattr(queue, "state", None) is PlaybackState.IDLE
-            ):
-                key = (str(report.player_id or ""), str(report.uri))
-                refs = self._play_refs.get(key, [])
-                if session in refs:
-                    refs.remove(session)
-                if not refs:
-                    self._play_refs.pop(key, None)
-            return
-
-        if not self._should_log(report):
-            self.logger.debug(
-                "skipped: %s (fully_played=%s, is_playing=%s)",
-                report.uri,
-                report.fully_played,
-                report.is_playing,
-            )
-            return
-
-        client_ref = self._take_play_ref(report)
-        payload = (
-            self._build_payload(report, client_ref=client_ref)
-            if client_ref
-            else self._build_payload(report)
-        )
-        payload.update(await self._weather_snapshot())
-        if await self._push(payload):
-            # Opportunistic drain: a push that just succeeded is good evidence
-            # the server is reachable again.
-            await self._backlog.drain(self._push)
-        else:
-            await self._backlog.append(payload)
 
     def _song_session_for_report(
         self, report: MediaItemPlaybackProgressReport
@@ -1090,7 +1275,7 @@ class ListeningHabitsProvider(PluginProvider):
         client_ref: str | None = None,
     ) -> dict[str, Any]:
         """Map a playback report onto the log server's schema."""
-        played_at = (played_at or datetime.now(tz=UTC)).astimezone()
+        played_at = (played_at or utc()).astimezone()
         streamdetails: StreamDetails | None = self._quality.recall(report.uri)
         audio_format = streamdetails.audio_format if streamdetails else None
         # MA's own notion of lossless, rather than a hardcoded codec list.
@@ -1213,11 +1398,13 @@ class ListeningHabitsProvider(PluginProvider):
 
         try:
             item = await self.mass.music.get_item_by_uri(report.uri)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
             self.logger.debug("Could not resolve audiobook chapters for %s: %s", report.uri, err)
             return
+        if not (metadata := getattr(item, "metadata", None)):
+            return
         chapters = sorted(
-            item.metadata.chapters or [], key=lambda chapter: (chapter.start, chapter.position)
+            metadata.chapters or [], key=lambda chapter: (chapter.start, chapter.position)
         )
         if not chapters:
             return
@@ -1269,7 +1456,7 @@ class ListeningHabitsProvider(PluginProvider):
             # must not claim everything heard in an earlier session.
             initial_listened = position if position <= 120 else 0
             session = {
-                "started_at": datetime.now(tz=UTC) - timedelta(seconds=initial_listened),
+                "started_at": utc() - timedelta(seconds=initial_listened),
                 "position": position,
                 "observed_at": now,
                 "listened": initial_listened,
@@ -1277,8 +1464,7 @@ class ListeningHabitsProvider(PluginProvider):
                 "persisted_listened": initial_listened,
                 "client_ref": (
                     self._current_client_ref(player_id, None)
-                    or f"ma-podcast-session:{actor_id}:"
-                    f"{int(datetime.now(tz=UTC).timestamp())}"
+                    or f"ma-podcast-session:{actor_id}:{int(utc().timestamp())}"
                 ),
                 "weather": await self._weather_snapshot(),
             }
@@ -1309,8 +1495,7 @@ class ListeningHabitsProvider(PluginProvider):
             del self._last_counted[counted_key]
 
         crossed_update = any(
-            reported < threshold <= listened
-            for threshold in PODCAST_SESSION_UPDATE_THRESHOLDS_S
+            reported < threshold <= listened for threshold in PODCAST_SESSION_UPDATE_THRESHOLDS_S
         )
         if (reported == 0 and listened >= PODCAST_SESSION_MIN_S) or crossed_update:
             await self._publish_podcast(report, session, listened)
@@ -1348,7 +1533,7 @@ class ListeningHabitsProvider(PluginProvider):
             client_ref_prefix="ma-podcast-session",
         )
         payload["client_ref"] = session["client_ref"]
-        checked_at = datetime.now(tz=UTC).astimezone()
+        checked_at = utc().astimezone()
         payload["podcast_checked_at"] = int(checked_at.timestamp())
         payload["podcast_checked_at_local"] = checked_at.isoformat(timespec="seconds")
         payload["podcast_position_s"] = listened
@@ -1365,7 +1550,7 @@ class ListeningHabitsProvider(PluginProvider):
         try:
             with open(self._podcast_state_path, encoding="utf-8") as handle:
                 records = json.load(handle)
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except FileNotFoundError, json.JSONDecodeError, OSError:
             return
         if not isinstance(records, list):
             return
@@ -1385,7 +1570,7 @@ class ListeningHabitsProvider(PluginProvider):
                     "client_ref": str(record["client_ref"]),
                     "weather": record.get("weather") or {},
                 }
-            except (KeyError, TypeError, ValueError):
+            except KeyError, TypeError, ValueError:
                 continue
 
     async def _save_podcast_sessions(self) -> None:
@@ -1414,14 +1599,14 @@ class ListeningHabitsProvider(PluginProvider):
         temp_path = f"{self._podcast_state_path}.tmp"
         with open(temp_path, "w", encoding="utf-8") as handle:
             json.dump(records, handle, separators=(",", ":"))
-        os.replace(temp_path, self._podcast_state_path)
+        os.replace(temp_path, self._podcast_state_path)  # noqa: PTH105 - atomic replacement
 
     async def _handle_ambient_report(self, report: MediaItemPlaybackProgressReport) -> None:
         """Track an ambient sound, including brief Stop -> Play interruptions."""
         player_id = report.player_id or ""
         key = (player_id, report.uri)
         segment_elapsed = max(0, int(report.seconds_played or 0))
-        now = datetime.now(tz=UTC)
+        now = utc()
         session = self._ambient_sessions.get(key)
 
         if session is not None and report.is_playing and "stopped_at" in session:
@@ -1431,9 +1616,7 @@ class ListeningHabitsProvider(PluginProvider):
                 # the earlier segment as an offset so the log row's duration
                 # remains cumulative while excluding the stopped interval.
                 prior_elapsed = int(session["elapsed"])
-                session["segment_offset"] = (
-                    prior_elapsed if segment_elapsed < prior_elapsed else 0
-                )
+                session["segment_offset"] = prior_elapsed if segment_elapsed < prior_elapsed else 0
                 del session["stopped_at"]
             else:
                 session = None
@@ -1464,9 +1647,7 @@ class ListeningHabitsProvider(PluginProvider):
                 reported_elapsed < threshold <= elapsed
                 for threshold in AMBIENT_SESSION_UPDATE_THRESHOLDS_S
             )
-            if (
-                reported_elapsed == 0 and elapsed >= AMBIENT_SESSION_MIN_S
-            ) or crossed_update:
+            if (reported_elapsed == 0 and elapsed >= AMBIENT_SESSION_MIN_S) or crossed_update:
                 await self._publish_ambient(report, session, elapsed)
             return
 
@@ -1512,9 +1693,7 @@ class ListeningHabitsProvider(PluginProvider):
             # with MA's existing image proxy, which Listening Habits already
             # knows how to relay to browsers securely.
             source_provider = report.uri.partition("://")[0]
-            icon_data = self.mass.get_provider_icon_data(
-                source_provider, ProviderIconVariant.DARK
-            )
+            icon_data = self.mass.get_provider_icon_data(source_provider, ProviderIconVariant.DARK)
             if icon_data:
                 payload["artwork_url"] = self.mass.metadata.get_image_url(
                     MediaItemImage(
@@ -1578,7 +1757,7 @@ class ListeningHabitsProvider(PluginProvider):
                             snapshot = snapshot_from_open_meteo(await response.json())
                             if snapshot is not None:
                                 self._weather_source = "Open-Meteo"
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
             self.logger.debug("Weather snapshot unavailable: %s", err)
         if snapshot is not None:
             self._weather_cache = (now, snapshot)
@@ -1617,14 +1796,10 @@ class ListeningHabitsProvider(PluginProvider):
         """Return (device_type, room, display_name) for the player that played this."""
         if not player_id:
             return None, None, None
-        # The report's `player_id` is the *queue* id (the playback tracker
-        # passes `queue.queue_id`), which is the player's own id for a normal
-        # queue but worth resolving through the queue rather than assuming.
-        queue = self.mass.player_queues.get(player_id)
-        player = self.mass.players.get_player(queue.queue_id if queue else player_id)
+        player = self.mass.players.get_player(self.mass.player_queues.player_id_for(player_id))
         if player is None:
             return None, None, None
-        name = player.display_name
+        name = player.name
         device_type, room = guess_device_type_and_room(name)
         if device_type is not None:
             return device_type, room, name
@@ -1645,13 +1820,11 @@ class ListeningHabitsProvider(PluginProvider):
     # transport
     # ------------------------------------------------------------------
 
-    def _current_client_ref(
-        self, player_id: str | None, queue_item_id: str | None
-    ) -> str | None:
+    def _current_client_ref(self, player_id: str | None, queue_item_id: str | None) -> str | None:
         """Return the client reference for the active queue item, if known."""
         if not player_id:
             return None
-        player_key = str(player_id)
+        player_key = self.mass.player_queues.player_id_for(str(player_id))
         queue = self.mass.player_queues.get(player_key)
         if queue is not None and (item := queue.current_item) is not None:
             self._remember_current_play(player_key, item)
@@ -1662,14 +1835,14 @@ class ListeningHabitsProvider(PluginProvider):
             return None
         return str(session["client_ref"])
 
-    def _current_memory_ref(
-        self, player_id: str | None, queue_item_id: str | None
-    ) -> str | None:
+    def _current_memory_ref(self, player_id: str | None, queue_item_id: str | None) -> str | None:
         """Return a current ref only when this media type has a single listen row."""
         client_ref = self._current_client_ref(player_id, queue_item_id)
         if not client_ref or not player_id:
             return None
-        session = getattr(self, "_current_plays", {}).get(str(player_id))
+        session = getattr(self, "_current_plays", {}).get(
+            self.mass.player_queues.player_id_for(str(player_id))
+        )
         if session is None or not session.get("memory_supported", True):
             return None
         return client_ref
@@ -1691,20 +1864,20 @@ class ListeningHabitsProvider(PluginProvider):
                 self._marks_url(),
                 params={key: value for key, value in (params or {}).items() if value is not None},
                 headers={"Authorization": f"Bearer {self._token}"},
-                timeout=PUSH_TIMEOUT_S,
+                timeout=ClientTimeout(total=PUSH_TIMEOUT_S),
             )
             if method == "GET"
             else self.mass.http_session.post(
                 self._marks_url(),
                 json=body or {},
                 headers={"Authorization": f"Bearer {self._token}"},
-                timeout=PUSH_TIMEOUT_S,
+                timeout=ClientTimeout(total=PUSH_TIMEOUT_S),
             )
         )
         async with request as response:
             try:
                 payload = await response.json()
-            except Exception:
+            except Exception:  # noqa: BLE001 - invalid response body
                 payload = {}
             if response.status >= 400:
                 message = payload.get("error") if isinstance(payload, dict) else None
@@ -1712,7 +1885,7 @@ class ListeningHabitsProvider(PluginProvider):
                     response.status, message or f"marks request failed ({response.status})"
                 )
             if not isinstance(payload, dict):
-                raise RuntimeError("marks endpoint returned an invalid response")
+                raise TypeError("marks endpoint returned an invalid response")
             return payload
 
     async def _flush_pending_mark(self, client_ref: str) -> None:
@@ -1725,7 +1898,7 @@ class ListeningHabitsProvider(PluginProvider):
                 "POST",
                 body={**pending, "client_ref": client_ref},
             )
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
             self.logger.debug("Could not apply pending Listening Habits mark: %s", err)
             return
         self._pending_marks.pop(client_ref, None)
@@ -1738,7 +1911,10 @@ class ListeningHabitsProvider(PluginProvider):
         # satisfy the log server's required artist/title contract.  Drop it
         # before HTTP rather than turning a harmless metadata gap into a red
         # 422 status and a misleading failed-listen counter.
-        if not str(payload.get("artist") or "").strip() or not str(payload.get("title") or "").strip():
+        if (
+            not str(payload.get("artist") or "").strip()
+            or not str(payload.get("title") or "").strip()
+        ):
             self.logger.debug(
                 "skipped incomplete Listening Habits payload: %s - %s",
                 payload.get("artist"),
@@ -1750,7 +1926,7 @@ class ListeningHabitsProvider(PluginProvider):
                 self._endpoint,
                 json=payload,
                 headers={"Authorization": f"Bearer {self._token}"},
-                timeout=PUSH_TIMEOUT_S,
+                timeout=ClientTimeout(total=PUSH_TIMEOUT_S),
             ) as response:
                 if response.status < 300:
                     self.logger.debug("logged %s - %s", payload.get("artist"), payload.get("title"))
@@ -1762,7 +1938,7 @@ class ListeningHabitsProvider(PluginProvider):
                     self._last_logged = {
                         "artist": payload.get("artist"),
                         "title": payload.get("title"),
-                        "at": datetime.now(UTC).timestamp(),
+                        "at": utc().timestamp(),
                     }
                     if client_ref:
                         await self._flush_pending_mark(str(client_ref))
@@ -1794,7 +1970,7 @@ class ListeningHabitsProvider(PluginProvider):
                     return True
                 self.logger.warning("push failed with status %s, queued", response.status)
                 self._note_result("error", f"HTTP {response.status}")
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
             self.logger.warning("push failed (%s), queued", err)
             self._note_result("error", str(err))
         return False
@@ -1833,7 +2009,7 @@ class ListeningHabitsProvider(PluginProvider):
                 f"{self._endpoint.rstrip('/')}/status",
                 params={"since": self._session_started_at},
                 headers={"Authorization": f"Bearer {self._token}"},
-                timeout=PUSH_TIMEOUT_S,
+                timeout=ClientTimeout(total=PUSH_TIMEOUT_S),
             ) as response:
                 response.raise_for_status()
                 payload = await response.json()
@@ -1846,121 +2022,9 @@ class ListeningHabitsProvider(PluginProvider):
                     payload["last_logged"] = self._last_logged
                 self._server_status_cache = (now, payload)
                 return dict(payload)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
             self.logger.debug("Could not read Listening Habits session count: %s", err)
             return {"logged_total": self._logged_total, "last_logged": self._last_logged}
-
-    async def get_status(self) -> dict[str, Any]:
-        """
-        Report ingest health, for the frontend's Now Playing indicator.
-
-        Reports the logging policy and submission health, not the current
-        song. Now Playing metadata remains independent of log qualification.
-
-        Never returns the token, only whether one is set.
-        """
-        weather = await self._weather_snapshot()
-        session = await self._server_session_status()
-        return {
-            "configured": bool(self._endpoint and self._token),
-            "song_log_after_s": SONG_LOG_THRESHOLD_S,
-            "endpoint": self._endpoint or None,
-            "healthy": self._last_result in (None, "ok"),
-            "backlog": await self._backlog.depth(),
-            "logged_total": session["logged_total"],
-            "failed_total": self._failed_total,
-            "last_result": self._last_result,
-            "last_error": self._last_error,
-            "last_logged": session.get("last_logged"),
-            "weather": weather or None,
-            "weather_entity": self._weather_entity or None,
-            "weather_source": self._weather_source,
-        }
-
-    async def get_marks(
-        self,
-        artist: str,
-        title: str,
-        player_id: str | None = None,
-        queue_item_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Return the LHS marks for the song currently shown by MA."""
-        client_ref = self._current_client_ref(player_id, queue_item_id)
-        memory_ref = self._current_memory_ref(player_id, queue_item_id)
-        result = await self._marks_request(
-            "GET",
-            params={
-                "artist": artist,
-                "title": title,
-                "client_ref": client_ref,
-            },
-        )
-        if memory_ref:
-            # The row may not exist until the provider receives the completed
-            # play. It is still a valid current-play target, so let the UI
-            # offer memory and let _flush_pending_mark finish it after ingest.
-            result["memory_available"] = True
-            pending = getattr(self, "_pending_marks", {}).get(memory_ref)
-            if pending is not None:
-                result["memory"] = bool(pending["wanted"])
-                result["memory_pending"] = True
-        return result
-
-    async def set_mark(
-        self,
-        artist: str,
-        title: str,
-        kind: str,
-        wanted: bool,
-        player_id: str | None = None,
-        queue_item_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Set one LHS mark, preserving memory's exact-play identity."""
-        clean_kind = kind.strip().lower()
-        client_ref = self._current_client_ref(player_id, queue_item_id)
-        memory_ref = self._current_memory_ref(player_id, queue_item_id)
-        if clean_kind == "memory" and not memory_ref:
-            raise ValueError("This play is not available to mark as a memory yet")
-        if clean_kind == "memory":
-            assert memory_ref is not None
-        request_ref = memory_ref if clean_kind == "memory" else client_ref
-        body = {
-            "artist": artist,
-            "title": title,
-            "kind": clean_kind,
-            "wanted": wanted,
-            "client_ref": request_ref,
-        }
-        try:
-            result = await self._marks_request("POST", body=body)
-        except MarksRequestError as err:
-            # The completion event has not reached LHS yet. Keep the user's
-            # explicit choice in MA memory and apply it immediately after the
-            # normal ingest succeeds.
-            if clean_kind == "memory" and getattr(err, "status", None) == 404:
-                if wanted:
-                    self._pending_marks[memory_ref] = {
-                        "artist": artist,
-                        "title": title,
-                        "kind": "memory",
-                        "wanted": True,
-                    }
-                else:
-                    self._pending_marks.pop(memory_ref, None)
-                result = await self._marks_request(
-                    "GET",
-                    params={
-                        "artist": artist,
-                        "title": title,
-                        "client_ref": memory_ref,
-                    },
-                )
-                result["memory"] = bool(wanted)
-                result["memory_available"] = True
-                result["memory_pending"] = bool(wanted)
-            else:
-                raise
-        return result
 
     async def _stats_request(self, params: dict[str, str]) -> dict[str, Any]:
         """Read one entity's aggregate from the private Listening Habits API."""
@@ -1971,96 +2035,25 @@ class ListeningHabitsProvider(PluginProvider):
                 f"{api_root(self._endpoint)}/api/detail",
                 params=params,
                 headers={"Authorization": f"Bearer {self._token}"},
-                timeout=PUSH_TIMEOUT_S,
+                timeout=ClientTimeout(total=PUSH_TIMEOUT_S),
             ) as response:
                 try:
                     payload = await response.json()
-                except Exception:
+                except Exception:  # noqa: BLE001 - invalid response body
                     payload = {}
                 if response.status >= 400:
                     message = payload.get("error") if isinstance(payload, dict) else None
-                    raise RuntimeError(
+                    raise RuntimeError(  # noqa: TRY301
                         message or f"stats request failed ({response.status})"
                     )
                 if not isinstance(payload, dict):
-                    raise RuntimeError("stats endpoint returned an invalid response")
+                    raise TypeError("stats endpoint returned an invalid response")  # noqa: TRY301
                 return payload
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - isolate optional metadata and ingest failures
             # Detail pages are decoration. A temporary log-server failure must
             # never interfere with playback or make the MA page unusable.
             self.logger.debug("Could not read Listening Habits stats: %s", err)
             return {"found": False}
-
-    async def get_stats(
-        self,
-        kind: str,
-        artist: str | None = None,
-        title: str | None = None,
-        album: str | None = None,
-        station: str | None = None,
-    ) -> dict[str, Any]:
-        """Return first/last/count stats for an MA detail-page entity."""
-        clean_kind = str(kind or "").strip().lower()
-        if clean_kind not in {"track", "album", "artist", "radio"}:
-            raise ValueError("stats kind must be track, album, artist, or radio")
-        params: dict[str, str] = {"kind": clean_kind}
-        if clean_kind == "radio":
-            if not station or not str(station).strip():
-                raise ValueError("radio stats need a station")
-            params["source_name"] = str(station).strip()
-        else:
-            if not artist or not str(artist).strip():
-                raise ValueError(f"{clean_kind} stats need an artist")
-            params["artist"] = str(artist).strip()
-            if clean_kind == "track":
-                if not title or not str(title).strip():
-                    raise ValueError("track stats need a title")
-                params["title"] = str(title).strip()
-            elif clean_kind == "album":
-                if not album or not str(album).strip():
-                    raise ValueError("album stats need an album")
-                params["album"] = str(album).strip()
-        return await self._stats_request(params)
-
-    async def get_on_air(self, station: str | None = None) -> dict[str, Any] | None:
-        """
-        Report who is presenting on a live station right now, or None.
-
-        Exists because MA has nowhere to get this. A station's show and DJ are
-        not in the stream: ICY metadata carries the song and nothing else, and
-        StreamMetadata.description -- the field built for exactly this -- is
-        populated by only a couple of providers, none of which serve this
-        station. The log server already scrapes the station's schedule page to
-        attribute logged plays, so this asks it rather than growing a second
-        scraper here that could disagree with the first.
-
-        `station` is the station name as the player reports it, not a slug;
-        resolving it is this provider's job, not the caller's.
-        """
-        slug = on_air_station_slug(station)
-        if not slug or not self._endpoint or not self._token:
-            return None
-        now = datetime.now(UTC).timestamp()
-        if (cached := self._on_air_cache.get(slug)) and cached[0] > now:
-            return cached[1]
-        try:
-            async with self.mass.http_session.get(
-                on_air_url(self._endpoint, slug),
-                headers={"Authorization": f"Bearer {self._token}"},
-                timeout=ON_AIR_TIMEOUT_S,
-            ) as response:
-                if response.status >= 400:
-                    self.logger.debug("on-air lookup for %s returned %s", slug, response.status)
-                    return None
-                block = self._as_on_air(await response.json())
-        except Exception as err:
-            # Nobody's listening is harmed by not knowing who the DJ is, so a
-            # failure here is debug-level and simply uncached: the next poll
-            # gets a fresh try rather than inheriting a shrugged-off answer.
-            self.logger.debug("on-air lookup for %s failed: %s", slug, err)
-            return None
-        self._on_air_cache[slug] = (now + self._on_air_ttl(block, now), block)
-        return block
 
     @staticmethod
     def _on_air_ttl(block: dict[str, Any] | None, now: float) -> float:

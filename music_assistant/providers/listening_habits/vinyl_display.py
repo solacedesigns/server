@@ -7,6 +7,8 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from aiohttp import ClientTimeout
+
 from .helpers import api_root
 
 if TYPE_CHECKING:
@@ -101,11 +103,11 @@ class VinylDisplayBridge:
             async with provider.mass.http_session.get(
                 f"{api_root(provider._endpoint)}/api/now-playing",
                 headers={"Authorization": f"Bearer {provider._token}"},
-                timeout=VINYL_TIMEOUT_SECONDS,
+                timeout=ClientTimeout(total=VINYL_TIMEOUT_SECONDS),
             ) as response:
                 if response.status != 200:
                     return None
                 return vinyl_snapshot(await response.json(), player_id)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - artwork or display failure is optional
             provider.logger.debug("Vinyl display metadata unavailable: %s", err)
             return None

@@ -21,8 +21,8 @@ async def test_player_config_defaults_to_logging_all_players() -> None:
     provider.mass = MagicMock()
     provider.mass.webserver.auth.list_users = AsyncMock(return_value=[])
     provider.mass.players.all_players.return_value = [
-        SimpleNamespace(player_id="kitchen", display_name="Kitchen", type=PlayerType.PLAYER),
-        SimpleNamespace(player_id="display", display_name="Display", type=PlayerType.DISPLAY),
+        SimpleNamespace(player_id="kitchen", name="Kitchen", type=PlayerType.PLAYER),
+        SimpleNamespace(player_id="display", name="Display", type=PlayerType.DISPLAY),
     ]
     provider.mass.get_provider.return_value = None
     provider.logger = Mock()

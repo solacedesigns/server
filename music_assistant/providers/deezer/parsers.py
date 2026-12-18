@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from deezer_python_gql.generated.enums import AlbumType as DeezerAlbumType
@@ -26,6 +26,8 @@ from deezer_python_gql.generated.get_recently_played import (
 from deezer_python_gql.generated.get_track import GetTrackTrack
 from music_assistant_models.enums import (
     AlbumType,
+    ArtistType,
+    ContentType,
     ExternalID,
     ImageType,
     MediaType,
@@ -34,6 +36,7 @@ from music_assistant_models.media_items import (
     Album,
     Artist,
     Audiobook,
+    AudioFormat,
     ItemMapping,
     MediaItemChapter,
     MediaItemImage,
@@ -48,14 +51,17 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE, UNKNOWN_ARTIST
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
 
 from .constants import (
+    AUTHOR_ARTIST_PREFIX,
     FLOW_CONFIG_PREFIX,
     FLOW_PLAYLIST_ID,
     PERSONAL_ALBUM_PREFIX,
     PERSONAL_ARTIST_PREFIX,
     SMART_TRACKLIST_PREFIX,
+    UNKNOWN_ARTIST_ID,
 )
 from .helpers import (
     create_virtual_playlist,
@@ -64,6 +70,7 @@ from .helpers import (
 if TYPE_CHECKING:
     from deezer_python_gql.generated.fragments import (
         AlbumFields,
+        AlbumFieldsSubtypes,
         ArtistFields,
         AudiobookFields,
         LivestreamFields,
@@ -117,15 +124,17 @@ class _HasUrl(Protocol):
     def url(self) -> object: ...
 
 
-def _cover_image(provider: DeezerProvider, cover: _CoverLike | None) -> MediaItemImage | None:
+def _cover_image(
+    provider: DeezerProvider, cover: _CoverLike | None, image_type: ImageType = ImageType.THUMB
+) -> MediaItemImage | None:
     """
-    Create a THUMB image from a GQL cover/picture object with a `.urls` list.
+    Create an image (THUMB by default) from a GQL cover/picture object with a `.urls` list.
 
     Returns None when the cover is absent or has no URLs.
     """
     if cover and cover.urls:
         return MediaItemImage(
-            type=ImageType.THUMB,
+            type=image_type,
             path=cover.urls[0],
             provider=provider.instance_id,
             remotely_accessible=True,
@@ -139,6 +148,7 @@ def _provider_mapping(
     *,
     available: bool = True,
     is_unique: bool | None = None,
+    audio_format: AudioFormat | None = None,
 ) -> ProviderMapping:
     """Create a ProviderMapping for the given item."""
     return ProviderMapping(
@@ -147,6 +157,7 @@ def _provider_mapping(
         provider_instance=provider.instance_id,
         available=available,
         is_unique=is_unique,
+        audio_format=audio_format or AudioFormat(),
     )
 
 
@@ -163,6 +174,20 @@ def _track_available(
     if media.rights.sub is None:
         return False
     return bool(media.rights.sub.available)
+
+
+def _track_audio_format(
+    provider: DeezerProvider,
+    track: TrackFields | SearchSearchResultsTracksEdgesNode | GetTrackTrack,
+) -> AudioFormat:
+    """Return the best format the track has among those the account asks for."""
+    if track.media is None:
+        return AudioFormat()
+    sizes = track.media.estimated_sizes.model_dump(by_alias=True)
+    for fmt in provider.gw_client.formats:
+        if sizes.get(fmt["format"]):
+            return parse_audio_format(fmt["format"])
+    return AudioFormat()
 
 
 def parse_track(
@@ -240,7 +265,12 @@ def parse_track(
         artists=artists,
         album=album,
         provider_mappings={
-            _provider_mapping(provider, track.id, available=_track_available(track))
+            _provider_mapping(
+                provider,
+                track.id,
+                available=_track_available(track),
+                audio_format=_track_audio_format(provider, track),
+            )
         },
         metadata=_parse_track_metadata(provider, track),
         track_number=track_number,
@@ -287,6 +317,9 @@ def parse_artist(
     images: UniqueList[MediaItemImage] = UniqueList()
     if img := _cover_image(provider, artist.picture):
         images.append(img)
+    # only the artist details carry the hero picture
+    if img := _cover_image(provider, getattr(artist, "hero_picture", None), ImageType.FANART):
+        images.append(img)
     metadata = MediaItemMetadata(images=images) if images else MediaItemMetadata()
     if bio := getattr(artist, "bio", None):
         metadata.description = re.sub(r"<[^>]+>", "", bio.full).strip()
@@ -303,6 +336,27 @@ def parse_artist(
     if getattr(artist, "is_favorite", False):
         item.favorite = True
     return item
+
+
+def parse_author(
+    provider: DeezerProvider,
+    artist_id: str,
+    name: str,
+    metadata: MediaItemMetadata | None = None,
+    favorite: bool | None = None,
+) -> Artist:
+    """Parse a Deezer artist as the author of audiobooks."""
+    item_id = f"{AUTHOR_ARTIST_PREFIX}{artist_id}"
+    return Artist(
+        item_id=item_id,
+        provider=provider.instance_id,
+        name=name,
+        artist_type=ArtistType.AUTHOR,
+        media_type=MediaType.ARTIST,
+        provider_mappings={_provider_mapping(provider, item_id)},
+        metadata=metadata or MediaItemMetadata(),
+        favorite=favorite,
+    )
 
 
 def parse_album(
@@ -327,7 +381,8 @@ def parse_album(
         images.append(img)
 
     deezer_type = album.type_
-    album_type = map_album_type(deezer_type, name)
+    # the search result has no subtypes
+    album_type = map_album_type(deezer_type, name, version, getattr(album, "subtypes", None))
 
     year: int | None = None
     if album.release_date:
@@ -439,6 +494,7 @@ def parse_podcast(
     metadata = MediaItemMetadata(
         images=images,
         explicit=getattr(podcast, "is_explicit", None),
+        genres={DEFAULT_AUDIOBOOK_PODCAST_GENRE},
     )
     if description := getattr(podcast, "description", None):
         metadata.description = description
@@ -517,6 +573,8 @@ def parse_audiobook(provider: DeezerProvider, audiobook: AudiobookFields) -> Aud
     metadata = MediaItemMetadata(
         images=images,
         explicit=audiobook.is_explicit,
+        # releaseDate can be a later re-release, the original one matches the album
+        release_date=parse_date(audiobook.original_release_date or audiobook.release_date),
     )
     if audiobook.description:
         metadata.description = audiobook.description
@@ -528,8 +586,8 @@ def parse_audiobook(provider: DeezerProvider, audiobook: AudiobookFields) -> Aud
     for edge in audiobook.contributors.edges:
         if AudiobookContributorRoles.NARRATOR in edge.roles:
             narrators.append(edge.node.name)
-        else:
-            authors.append(edge.node.name)
+        elif edge.node.id != UNKNOWN_ARTIST_ID:
+            authors.append(parse_author(provider, edge.node.id, edge.node.name))
 
     item = Audiobook(
         item_id=audiobook.id,
@@ -543,6 +601,9 @@ def parse_audiobook(provider: DeezerProvider, audiobook: AudiobookFields) -> Aud
         provider_mappings={_provider_mapping(provider, audiobook.id)},
         metadata=metadata,
     )
+    # only the audiobook details carry the UPC
+    if upc := getattr(audiobook, "upc", None):
+        item.external_ids.add((ExternalID.BARCODE, upc))
     if audiobook.is_favorite:
         item.favorite = True
     return item
@@ -563,20 +624,52 @@ def parse_audiobook_from_album(
 
     authors: UniqueList[str | Artist | ItemMapping] = UniqueList()
     for edge in album.contributors.edges:
-        if edge.node is not None:
-            authors.append(edge.node.name)
+        if edge.node is not None and edge.node.id != UNKNOWN_ARTIST_ID:
+            authors.append(parse_author(provider, edge.node.id, edge.node.name))
 
     return Audiobook(
         item_id=album.id,
         provider=provider.instance_id,
         name=album.display_title,
+        publisher=getattr(album, "label", None),
         authors=authors,
         media_type=MediaType.AUDIOBOOK,
         provider_mappings={_provider_mapping(provider, album.id)},
         metadata=MediaItemMetadata(
             images=images,
             explicit=getattr(album, "is_explicit", None),
+            release_date=parse_date(album.release_date),
         ),
+    )
+
+
+def parse_audiobook_from_chapter(
+    provider: DeezerProvider, chapter: SearchSearchResultsTracksEdgesNode
+) -> Audiobook:
+    """
+    Create the Audiobook a chapter belongs to (search context).
+
+    :param provider: The Deezer provider instance.
+    :param chapter: A track search result whose album is an audiobook.
+    """
+    assert chapter.album is not None
+    images: UniqueList[MediaItemImage] = UniqueList()
+    if img := _cover_image(provider, chapter.album.cover):
+        images.append(img)
+
+    authors: UniqueList[str | Artist | ItemMapping] = UniqueList()
+    for edge in chapter.contributors.edges:
+        if "MAIN" in edge.roles and edge.node.id != UNKNOWN_ARTIST_ID:
+            authors.append(parse_author(provider, edge.node.id, edge.node.name))
+
+    return Audiobook(
+        item_id=chapter.album.id,
+        provider=provider.instance_id,
+        name=chapter.album.display_title,
+        authors=authors,
+        media_type=MediaType.AUDIOBOOK,
+        provider_mappings={_provider_mapping(provider, chapter.album.id)},
+        metadata=MediaItemMetadata(images=images),
     )
 
 
@@ -684,8 +777,9 @@ def parse_gw_audiobook(provider: DeezerProvider, data: dict[str, Any]) -> Audiob
         )
 
     authors: UniqueList[str | Artist | ItemMapping] = UniqueList()
-    if art_name := data.get("ART_NAME"):
-        authors.append(art_name)
+    art_id = str(data.get("ART_ID", ""))
+    if art_id and art_id != UNKNOWN_ARTIST_ID and (art_name := data.get("ART_NAME")):
+        authors.append(parse_author(provider, art_id, art_name))
 
     return Audiobook(
         item_id=album_id,
@@ -763,33 +857,49 @@ def parse_gw_track(provider: DeezerProvider, song: dict[str, Any], position: int
     """
     song_id = str(song["SNG_ID"])
     is_personal = int(song_id) < 0
+
+    # Catalog tracks always carry an ALB_PICTURE hash. User uploads only get one when
+    # the uploaded file had embedded artwork, which Deezer extracts server-side; the
+    # field is present but empty otherwise.
+    images: UniqueList[MediaItemImage] = UniqueList()
+    if md5 := song.get("ALB_PICTURE"):
+        images.append(
+            MediaItemImage(
+                type=ImageType.THUMB,
+                path=deezer_cover_url(md5, "cover"),
+                provider=provider.instance_id,
+                remotely_accessible=True,
+            )
+        )
+
     artists: UniqueList[Artist | ItemMapping] = UniqueList()
     art_name = song.get("ART_NAME", "")
     art_id = str(song.get("ART_ID", "0"))
-    if art_name:
-        if is_personal or art_id == "0":
-            # Personal tracks have ART_ID=0 which doesn't exist on Deezer.
-            # Create a full Artist object so MA doesn't try to resolve it.
-            # Use a prefixed ID to avoid collisions with the track's provider mapping.
-            personal_art_id = f"{PERSONAL_ARTIST_PREFIX}{song_id}"
-            artists.append(
-                Artist(
-                    item_id=personal_art_id,
-                    provider=provider.instance_id,
-                    name=art_name,
-                    favorite=True,
-                    provider_mappings={_provider_mapping(provider, personal_art_id)},
-                )
+    if is_personal or art_id == "0":
+        # Personal tracks have ART_ID=0 which doesn't exist on Deezer.
+        # Create a full Artist object so MA doesn't try to resolve it.
+        # Use a prefixed ID to avoid collisions with the track's provider mapping.
+        # An upload whose file had no artist tag reports an empty ART_NAME; without a
+        # placeholder the track would carry no artist at all and library sync drops it.
+        personal_art_id = f"{PERSONAL_ARTIST_PREFIX}{song_id}"
+        artists.append(
+            Artist(
+                item_id=personal_art_id,
+                provider=provider.instance_id,
+                name=art_name or UNKNOWN_ARTIST,
+                favorite=True,
+                provider_mappings={_provider_mapping(provider, personal_art_id)},
             )
-        else:
-            artists.append(
-                ItemMapping(
-                    media_type=MediaType.ARTIST,
-                    item_id=art_id,
-                    provider=provider.instance_id,
-                    name=art_name,
-                )
+        )
+    elif art_name:
+        artists.append(
+            ItemMapping(
+                media_type=MediaType.ARTIST,
+                item_id=art_id,
+                provider=provider.instance_id,
+                name=art_name,
             )
+        )
 
     album: Album | ItemMapping | None = None
     alb_title = song.get("ALB_TITLE", "")
@@ -807,6 +917,7 @@ def parse_gw_track(provider: DeezerProvider, song: dict[str, Any], position: int
                 favorite=True,
                 artists=artists,
                 provider_mappings={_provider_mapping(provider, personal_alb_id)},
+                metadata=MediaItemMetadata(images=UniqueList(images)),
             )
         else:
             album = ItemMapping(
@@ -823,11 +934,14 @@ def parse_gw_track(provider: DeezerProvider, song: dict[str, Any], position: int
         name=name,
         version=version,
         duration=int(song.get("DURATION", 0)),
-        favorite=is_personal,
+        favorite=True if is_personal else None,
         artists=artists,
         album=album,
         provider_mappings={_provider_mapping(provider, song_id, available=True)},
         position=position,
+        # An upload without an album tag has no Album object to carry the cover, so keep
+        # it on the track as well.
+        metadata=MediaItemMetadata(images=images),
     )
 
 
@@ -892,11 +1006,27 @@ def apply_web_url(item: Artist | Album, gql_result: _HasUrl) -> None:
             pm.url = web_url
 
 
-def map_album_type(deezer_type: DeezerAlbumType | None, title: str) -> AlbumType:
-    """Map Deezer album type to Music Assistant AlbumType."""
-    inferred = infer_album_type(title, "")
+def map_album_type(
+    deezer_type: DeezerAlbumType | None,
+    title: str,
+    version: str,
+    subtypes: AlbumFieldsSubtypes | None,
+) -> AlbumType:
+    """
+    Map Deezer album type to Music Assistant AlbumType.
+
+    :param deezer_type: The album type Deezer reports.
+    :param title: The album title without its version.
+    :param version: The version split off the title, such as "Live".
+    :param subtypes: Deezer's live and compilation flags, absent in search results.
+    """
+    if subtypes is not None and subtypes.is_live:
+        return AlbumType.LIVE
+    inferred = infer_album_type(title, version)
     if inferred in (AlbumType.SOUNDTRACK, AlbumType.LIVE):
         return inferred
+    if subtypes is not None and subtypes.is_compilation:
+        return AlbumType.COMPILATION
     if deezer_type is None:
         return AlbumType.UNKNOWN
     match deezer_type:
@@ -918,3 +1048,22 @@ def parse_date(date_value: str | None) -> datetime | None:
         return datetime.fromisoformat(str(date_value))
     except ValueError, TypeError:
         return None
+
+
+def parse_audio_format(deezer_format: str) -> AudioFormat:
+    """Return the audio format a Deezer format name stands for."""
+    return AudioFormat(
+        content_type=ContentType.try_parse(deezer_format.split("_", maxsplit=1)[0]),
+        # the sample rate of a FLAC_24 file is only known from the file itself
+        bit_depth=24 if deezer_format == "FLAC_24" else 16,
+        bit_rate={"MP3_320": 320, "MP3_128": 128}.get(deezer_format),
+    )
+
+
+def parse_bookmark_time(bookmarked_at: str) -> datetime | None:
+    """Parse when Deezer saved a podcast episode bookmark."""
+    timestamp = parse_date(bookmarked_at)
+    if timestamp is not None and timestamp.tzinfo is None:
+        # the core compares against an aware timestamp; Deezer's times are UTC
+        timestamp = timestamp.replace(tzinfo=UTC)
+    return timestamp

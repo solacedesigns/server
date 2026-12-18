@@ -103,13 +103,14 @@ async def test_refresh_playlist_track_cache_bypasses_provider_cache(
     """Refresh playlist page zero without returning the provider's stale cache entry."""
     provider = Mock(instance_id="tidal")
 
-    async def get_playlist_tracks(*args: object, **kwargs: object) -> list[object]:
+    async def get_playlist_tracks(*_args: object, **_kwargs: object) -> list[object]:
         assert BYPASS_CACHE.get()
         return []
 
     provider.get_playlist_tracks = AsyncMock(side_effect=get_playlist_tracks)
 
-    await playlist_ctrl._refresh_playlist_track_cache(provider, "playlist-id")
+    playlist_ctrl._playlist_provider = Mock(return_value=provider)  # type: ignore[method-assign]
+    await playlist_ctrl._refresh_provider_playlist_tracks("playlist-id", "tidal")
 
     provider.get_playlist_tracks.assert_awaited_once_with("playlist-id", page=0)
     assert not BYPASS_CACHE.get()

@@ -67,16 +67,14 @@ async def test_run_setup_retries_with_preserved_token_after_validation_error() -
         {CONF_TOKEN: "rejected-token"},
         {CONF_TOKEN: "replacement-token"},
     ]
-    session.finish.side_effect = [
-        SetupFlowError("Rejected", translation_key="login_failed"),
-        None,
-    ]
+    finish_error = SetupFlowError("Rejected", translation_key="login_failed")
+    session.finish.side_effect = [finish_error, None]
 
     await run_setup(session)
 
     second_entries = session.form.await_args_list[1].args[0]
     assert second_entries[-1].value == "rejected-token"
-    assert session.form.await_args_list[1].kwargs["errors"] == {"base": "login_failed"}
+    assert session.form.await_args_list[1].kwargs["errors"] == {"base": finish_error}
     assert session.finish.await_args_list[-1].args[0] == {CONF_TOKEN: "replacement-token"}
 
 
@@ -113,7 +111,8 @@ async def test_provider_initialization_uses_setup_token() -> None:
         await provider.handle_async_init()
 
     provider.get_setup_value.assert_called_once_with(CONF_TOKEN)
-    client_cls.assert_called_once_with("setup-token")
+    provider.logger.getChild.assert_called_once_with("api")
+    client_cls.assert_called_once_with("setup-token", logger=provider.logger.getChild.return_value)
     client.connect.assert_awaited_once()
 
 
@@ -154,7 +153,8 @@ async def test_provider_initialization_uses_migrated_legacy_token() -> None:
 
     provider.mass.config.get.assert_called_once()
     provider.mass.config.decrypt_string.assert_called_once_with("encrypted:legacy-token")
-    client_cls.assert_called_once_with("legacy-token")
+    provider.logger.getChild.assert_called_once_with("api")
+    client_cls.assert_called_once_with("legacy-token", logger=provider.logger.getChild.return_value)
     client.connect.assert_awaited_once()
 
 

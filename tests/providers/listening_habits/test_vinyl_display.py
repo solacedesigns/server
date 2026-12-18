@@ -5,7 +5,10 @@ from __future__ import annotations
 import logging
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
+
+from aiohttp import ClientTimeout
 
 from music_assistant.providers.listening_habits.vinyl_display import (
     DEFAULT_VINYL_PLAYER_ID,
@@ -89,7 +92,7 @@ class VinylBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.player = SimpleNamespace(
             available=True, powered=True, active_source="phono", current_media=None
         )
-        self.provider = SimpleNamespace(
+        self.provider: Any = SimpleNamespace(
             config=MagicMock(),
             _endpoint="https://example.com/api/ingest",
             _token="test-only",
@@ -100,7 +103,7 @@ class VinylBridgeTests(unittest.IsolatedAsyncioTestCase):
         )
         self.provider.config.get_value.return_value = DEFAULT_VINYL_PLAYER_ID
         self.provider.mass.players.get_player_state.return_value = self.player
-        self.bridge = VinylDisplayBridge(self.provider)
+        self.bridge: Any = VinylDisplayBridge(self.provider)  # type: ignore[arg-type]
 
     async def test_rejects_other_players_and_streaming(self) -> None:
         """Do not fetch metadata for unrelated players or a native stream."""
@@ -152,7 +155,7 @@ class VinylBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.provider.mass.http_session.get.assert_called_once_with(
             "https://example.com/api/now-playing",
             headers={"Authorization": "Bearer test-only"},
-            timeout=3,
+            timeout=ClientTimeout(total=3),
         )
 
 

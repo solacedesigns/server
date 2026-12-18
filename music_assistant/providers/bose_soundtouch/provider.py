@@ -21,6 +21,7 @@ from .config import (
     CONF_SEARCH_RESULT,
     CONF_SEARCH_TARGET,
     PRESET_KEY_PREFIX,
+    PresetResults,
     build_preset_config_entries,
     preset_media_key,
 )
@@ -33,7 +34,11 @@ if TYPE_CHECKING:
         ConfigEntry,
         ProviderConfig,
     )
+    from music_assistant_models.enums import ProviderFeature
+    from music_assistant_models.provider import ProviderManifest
     from zeroconf.asyncio import AsyncServiceInfo
+
+    from music_assistant.mass import MusicAssistant
 
 
 def _search_values_to_reset(changed_keys: set[str]) -> tuple[str, ...]:
@@ -50,9 +55,23 @@ def _search_values_to_reset(changed_keys: set[str]) -> tuple[str, ...]:
 class BoseSoundTouchProvider(PlayerProvider):
     """Player provider for Bose SoundTouch speakers."""
 
+    def __init__(
+        self,
+        mass: MusicAssistant,
+        manifest: ProviderManifest,
+        config: ProviderConfig,
+        supported_features: set[ProviderFeature] | None = None,
+    ) -> None:
+        """Initialize the provider."""
+        super().__init__(mass, manifest, config, supported_features)
+        self._preset_results: PresetResults = {}
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
-        return (CONF_ENTRY_MANUAL_DISCOVERY_IPS, *await build_preset_config_entries(self))
+        return (
+            CONF_ENTRY_MANUAL_DISCOVERY_IPS,
+            *await build_preset_config_entries(self, results=self._preset_results),
+        )
 
     async def handle_config_action(
         self, action: str
@@ -69,6 +88,7 @@ class BoseSoundTouchProvider(PlayerProvider):
             return await super().handle_config_action(action)
         if action == ACTION_SEARCH:
             self._reset_search_values(CONF_SEARCH_RESULT, CONF_SEARCH_TARGET)
+            self._preset_results = {}
         if action == ACTION_ASSIGN:
             selected = str(self.get_config_value(CONF_SEARCH_RESULT, "") or "")
             target = str(self.get_config_value(CONF_SEARCH_TARGET, "") or "")
@@ -80,14 +100,20 @@ class BoseSoundTouchProvider(PlayerProvider):
                     CONF_SEARCH_RESULT,
                     CONF_SEARCH_TARGET,
                 )
+                self._preset_results = {}
         return (
             CONF_ENTRY_MANUAL_DISCOVERY_IPS,
-            *await build_preset_config_entries(self, refresh_results=action == ACTION_SEARCH),
+            *await build_preset_config_entries(
+                self, refresh_results=action == ACTION_SEARCH, results=self._preset_results
+            ),
         )
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Handle logic when the config is updated."""
-        for key in _search_values_to_reset(changed_keys):
+        reset_keys = _search_values_to_reset(changed_keys)
+        if CONF_SEARCH_RESULT in reset_keys:
+            self._preset_results = {}
+        for key in reset_keys:
             self._update_config_value(key, "", immediate=True)
             if entry := config.values.get(key):
                 entry.value = ""
@@ -107,11 +133,11 @@ class BoseSoundTouchProvider(PlayerProvider):
         """
         return str(self.get_config_value(preset_media_key(preset_id), "") or "")
 
-    async def loaded_in_mass(self) -> None:
-        """Call after the provider has been loaded."""
+    async def discover_players(self) -> None:
+        """Set up the speakers at the manually configured addresses that are not attached."""
         manual_ips = cast("list[str]", self.config.get_value(CONF_ENTRY_MANUAL_DISCOVERY_IPS.key))
         for ip_address in manual_ips:
-            if stripped := ip_address.strip():
+            if (stripped := ip_address.strip()) and not self._get_player_by_ip(stripped):
                 await self.try_add_player(stripped)
 
     async def on_mdns_service_state_change(
@@ -126,7 +152,7 @@ class BoseSoundTouchProvider(PlayerProvider):
             return
         # if we already know a player on this address, just trigger an update
         if existing := self._get_player_by_ip(ip_address):
-            self.mass.players.trigger_player_update(existing.player_id)
+            existing.update_state()
             return
         # debounce setup to avoid duplicate work on rapid mDNS updates
         task_id = f"setup_soundtouch_{ip_address}"
@@ -148,20 +174,23 @@ class BoseSoundTouchProvider(PlayerProvider):
             self.logger.debug("SoundTouch device at %s returned no device id", ip_address)
             return
 
-        player_id = f"{PLAYER_ID_PREFIX}{info.device_id}"
-        if existing := self.mass.players.get_player(player_id):
+        protocol_id = f"{PLAYER_ID_PREFIX}{info.device_id}"
+        if existing := self.get_protocol(protocol_id):
             # already known: refresh its address and bail out
             assert isinstance(existing, BoseSoundTouchPlayer)
             existing.update_ip_address(ip_address)
             return
+        if not self.mass.players.wants_protocol(protocol_id):
+            self.logger.debug("Ignoring disabled SoundTouch player %s", info.name)
+            return
 
-        player = BoseSoundTouchPlayer(self, player_id, client, info)
+        player = BoseSoundTouchPlayer(self, protocol_id, client, info)
         try:
             await player.setup(info)
-            await self.mass.players.register_or_update(player)
+            await self.mass.players.register(player)
         except MusicAssistantError, aiohttp.ClientError, TimeoutError, OSError:
             self.logger.exception("Failed to register SoundTouch player %s", info.name)
-            await player.on_unload()
+            await player.on_detach()
             return
         self.logger.info("Registered Bose SoundTouch player: %s (%s)", info.name, ip_address)
 
@@ -172,10 +201,7 @@ class BoseSoundTouchProvider(PlayerProvider):
 
     def _get_player_by_ip(self, ip_address: str) -> BoseSoundTouchPlayer | None:
         """Return an existing SoundTouch player with the given IP address (if any)."""
-        for player in self.players:
-            if (
-                isinstance(player, BoseSoundTouchPlayer)
-                and player.device_info.ip_address == ip_address
-            ):
+        for player in self.protocols:
+            if isinstance(player, BoseSoundTouchPlayer) and player.ip_address == ip_address:
                 return player
         return None

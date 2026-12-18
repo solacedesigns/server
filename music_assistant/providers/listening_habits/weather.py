@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+from music_assistant.helpers.datetime import utc_timestamp
 
 PRECIPITATION_TERMS = ("rain", "drizzle", "snow", "sleet", "hail", "lightning")
 
@@ -45,17 +46,13 @@ def snapshot_from_hass_state(state: dict[str, Any]) -> dict[str, Any] | None:
     temperature = _number(attributes.get("temperature"))
     if temperature is None:
         return None
-    temperature_c = _temperature_c(
-        temperature, str(attributes.get("temperature_unit") or "°C")
-    )
+    temperature_c = _temperature_c(temperature, str(attributes.get("temperature_unit") or "°C"))
     apparent = _number(attributes.get("apparent_temperature"))
     if apparent is not None:
         apparent = _temperature_c(apparent, str(attributes.get("temperature_unit") or "°C"))
     condition_key = str(state.get("state") or "").strip().lower()
     condition = (
-        CONDITION_LABELS.get(condition_key)
-        or condition_key.replace("-", " ").capitalize()
-        or None
+        CONDITION_LABELS.get(condition_key) or condition_key.replace("-", " ").capitalize() or None
     )
     precipitation = (
         condition if any(term in condition_key for term in PRECIPITATION_TERMS) else None
@@ -124,7 +121,7 @@ def _open_meteo_condition(code: int | None) -> tuple[str, str | None, str]:
 def _number(value: Any) -> float | None:
     try:
         return float(value) if value is not None else None
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -153,10 +150,10 @@ def _timestamp(value: Any) -> int:
         return int(value)
     if isinstance(value, str) and value:
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(value)
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=UTC)
             return int(parsed.timestamp())
         except ValueError:
             pass
-    return int(datetime.now(UTC).timestamp())
+    return int(utc_timestamp())

@@ -17,13 +17,14 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
 
 def _controller(*, with_items: bool = True) -> tuple[PlayerQueuesController, PlayerQueue]:
     """Build a bare controller owning a single idle queue."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=0)
     items = (
         [QueueItem(queue_id=QUEUE_ID, queue_item_id="first", name="first", duration=100)]
@@ -41,7 +42,7 @@ def _controller(*, with_items: bool = True) -> tuple[PlayerQueuesController, Pla
     ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=MagicMock(state=MagicMock(playback_state=PlaybackState.IDLE))
+        return_value=MagicMock(playback_state=PlaybackState.IDLE, offline_by_power_control=False)
     )
     ctrl.logger = MagicMock()
     return ctrl, queue

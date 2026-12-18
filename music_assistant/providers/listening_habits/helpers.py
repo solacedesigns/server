@@ -156,10 +156,6 @@ class DurableQueue:
         async with self._lock:
             await asyncio.to_thread(self._append_sync, payload)
 
-    def _append_sync(self, payload: dict[str, Any]) -> None:
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload) + "\n")
-
     async def drain(self, push: Any) -> int:
         """
         Retry every queued payload, keeping whatever still fails.
@@ -199,6 +195,10 @@ class DurableQueue:
         """
         return await asyncio.to_thread(self._depth_sync)
 
+    def _append_sync(self, payload: dict[str, Any]) -> None:
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload) + "\n")
+
     def _depth_sync(self) -> int:
         if not os.path.exists(self.path):  # noqa: PTH110
             return 0
@@ -220,7 +220,7 @@ class DurableQueue:
                     # A torn final line from an interrupted write. Skipping it
                     # loses one play; refusing to parse the file would lose all
                     # of them, so this is the cheaper failure.
-                    self.logger.warning("discarding unparseable queue line")
+                    self.logger.warning("discarding unparsable queue line")
         return entries
 
     def _rewrite_sync(self, entries: list[dict[str, Any]]) -> None:
@@ -298,7 +298,8 @@ def station_playlist_url(ingest_endpoint: str, slug: str, limit: int = 12) -> st
 
 
 def station_play_client_ref(station_slug: str, play: Mapping[str, Any]) -> str:
-    """Return the stable ingest reference for a station-feed play.
+    """
+    Return the stable ingest reference for a station-feed play.
 
     The Current poller uses ``thecurrent:<play_id>``. Keeping that same
     identity lets the in-process MA logger and the older station poller merge

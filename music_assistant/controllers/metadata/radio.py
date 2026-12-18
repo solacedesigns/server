@@ -12,10 +12,9 @@ import asyncio
 from dataclasses import replace
 from io import BytesIO
 from time import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
-
 from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
 from music_assistant_models.errors import (
     InvalidDataError,
@@ -23,6 +22,7 @@ from music_assistant_models.errors import (
     MusicAssistantError,
     ProviderUnavailableError,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
 )
 from music_assistant_models.helpers import create_safe_string
 from music_assistant_models.media_items import (
@@ -39,7 +39,9 @@ from PIL import Image, UnidentifiedImageError
 from music_assistant.helpers.compare import compare_strings
 from music_assistant.helpers.images import get_image_data, is_svg_data
 from music_assistant.helpers.tags import split_artists
+from music_assistant.helpers.throttle_retry import parse_retry_after
 from music_assistant.helpers.util import parse_title_and_version
+from music_assistant.providers.itunes_artwork import ITunesArtworkMetadataProvider
 
 from .constants import (
     AD_DETECTION_PHRASES,
@@ -113,13 +115,12 @@ class RadioArtworkMixin:
             return metadata, "library track", artist_name, clean_track_name
 
         # Use MusicBrainz to get IDs for accurate external metadata lookups
-        musicbrainz_provider = self.mass.get_provider("musicbrainz")
-        if not musicbrainz_provider:
+        musicbrainz = self.mass.metadata.musicbrainz
+        if not musicbrainz:
             # No MusicBrainz, try library artist as fallback
             if metadata := await self._get_library_artist_metadata(artist_name):
                 return metadata, f"library artist '{artist_name}'", artist_name, clean_track_name
             return None, None, None, None
-        musicbrainz: MusicbrainzProvider = cast("MusicbrainzProvider", musicbrainz_provider)
 
         mb_result, swapped = await self._search_musicbrainz_with_variants(
             musicbrainz, artist_name, clean_track_name
@@ -214,6 +215,7 @@ class RadioArtworkMixin:
             except (
                 ProviderUnavailableError,
                 ResourceTemporarilyUnavailable,
+                RetriesExhausted,
                 InvalidDataError,
             ):
                 pass
@@ -222,16 +224,24 @@ class RadioArtworkMixin:
 
     def get_radio_stream_station_image(self, streamdetails: StreamDetails) -> str | None:
         """
-        Get station image URL from queue current item.
+        Get the station image URL of the queue item that owns the given streamdetails.
 
         :param streamdetails: StreamDetails for the radio stream.
         """
         if streamdetails.queue_id and (
             queue := self.mass.player_queues.get(streamdetails.queue_id)
         ):
-            if queue.current_item and queue.current_item.media_item:
-                if station_image := queue.current_item.media_item.image:
-                    return self.get_image_url(station_image)
+            current_item = queue.current_item
+            # the first in-band metadata of a freshly started station can arrive while the
+            # queue still reports the previous item as current, so only take the image
+            # from an item that actually holds these streamdetails
+            if (
+                current_item
+                and current_item.streamdetails is streamdetails
+                and current_item.media_item
+                and (station_image := current_item.media_item.image)
+            ):
+                return self.get_image_url(station_image)
         return None
 
     @staticmethod
@@ -350,9 +360,7 @@ class RadioArtworkMixin:
         # cover for a radio play.
         image_url = None
         if not fallback_image_url:
-            image_url = await self._get_itunes_artwork_by_name(
-                artist_name, track_name, album_name
-            )
+            image_url = await self._get_itunes_artwork_by_name(artist_name, track_name, album_name)
             if image_url:
                 await self.mass.cache.set(
                     key=cache_key,
@@ -415,44 +423,6 @@ class RadioArtworkMixin:
 
         return image_url or fallback_image_url, corrected_artist, corrected_track
 
-    async def _get_itunes_artwork_by_name(
-        self, artist_name: str, track_name: str, album_name: str | None = None
-    ) -> str | None:
-        """Return exact artist/track artwork from Apple's public iTunes catalog."""
-        clean_track, _ = parse_title_and_version(track_name, strip_for_search=True)
-        try:
-            async with self.mass.http_session.get(
-                "https://itunes.apple.com/search",
-                params={"term": f"{artist_name} {clean_track}", "entity": "song", "limit": 10},
-            ) as response:
-                response.raise_for_status()
-                results = (await response.json(content_type=None)).get("results", [])
-        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
-            self.logger.debug("iTunes radio artwork lookup failed: %s", err)
-            return None
-
-        artist_key = create_safe_string(artist_name)
-        track_key = create_safe_string(clean_track)
-        matches = [
-            item
-            for item in results
-            if create_safe_string(item.get("artistName", "")) == artist_key
-            and create_safe_string(
-                parse_title_and_version(item.get("trackName", ""), strip_for_search=True)[0]
-            )
-            == track_key
-            and item.get("artworkUrl100")
-        ]
-        if album_name and len(matches) > 1:
-            album_key = create_safe_string(album_name)
-            matches.sort(
-                key=lambda item: create_safe_string(item.get("collectionName", ""))
-                != album_key
-            )
-        if not matches:
-            return None
-        return str(matches[0]["artworkUrl100"]).replace("100x100bb", "600x600bb")
-
     async def update_radio_stream_artwork(self, streamdetails: StreamDetails) -> None:
         """
         Fetch and update radio stream artwork.
@@ -469,10 +439,13 @@ class RadioArtworkMixin:
             return
 
         try:
-            fallback_url = streamdetails.stream_metadata.image_url
-            original_artist = streamdetails.stream_metadata.artist
-            original_title = streamdetails.stream_metadata.title
-            album = streamdetails.stream_metadata.album
+            metadata = streamdetails.stream_metadata
+            fallback_url = metadata.image_url
+            original_artist = metadata.artist
+            original_title = metadata.title
+            if not original_artist or not original_title:
+                return
+            album = metadata.album
             image_url, corrected_artist, corrected_track = await self.get_image_url_by_name(
                 artist_name=original_artist,
                 track_name=original_title,
@@ -494,9 +467,13 @@ class RadioArtworkMixin:
             # exact iTunes song match when available; otherwise retain and
             # upconvert the station image. Without station art, image_url already
             # prefers the exact iTunes song lookup before broader providers.
-            final_image_url = itunes_image_url or fallback_url or image_url
-            if feed_is_low_resolution and not itunes_image_url and fallback_url:
-                final_image_url = self._upconvert_radio_artwork(fallback_url)
+            station_logo = self.get_radio_stream_station_image(streamdetails)
+            feed_art = fallback_url if fallback_url != station_logo else None
+            final_image_url = itunes_image_url or feed_art or image_url or fallback_url
+            if feed_is_low_resolution and not itunes_image_url and feed_art:
+                final_image_url = self._upconvert_radio_artwork(feed_art)
+            if streamdetails.stream_metadata is not metadata:
+                return
             if (
                 final_image_url != fallback_url
                 or final_artist != original_artist
@@ -508,7 +485,7 @@ class RadioArtworkMixin:
                 # duration and elapsed_time among them, which is what the player
                 # progress bar is drawn from.
                 streamdetails.stream_metadata = replace(
-                    streamdetails.stream_metadata,
+                    metadata,
                     title=final_title,
                     artist=final_artist,
                     image_url=final_image_url,
@@ -518,6 +495,65 @@ class RadioArtworkMixin:
                     self.mass.player_queues.signal_update(streamdetails.queue_id)
         except MusicAssistantError:
             pass
+
+    async def _get_itunes_artwork_by_name(
+        self, artist_name: str, track_name: str, album_name: str | None = None
+    ) -> str | None:
+        """Return exact artist/track artwork from Apple's public iTunes catalog."""
+        clean_track, _ = parse_title_and_version(track_name, strip_for_search=True)
+        key = f"itunes|{artist_name.casefold()}|{clean_track.casefold()}|{album_name or ''}"
+        cached = await self.mass.cache.get(key=key, category=CACHE_CATEGORY_RADIO_ARTWORK)
+        if cached is not None:
+            return cached or None
+        try:
+            async with (
+                ITunesArtworkMetadataProvider.throttler.acquire(),
+                self.mass.http_session.get(
+                    "https://itunes.apple.com/search",
+                    params={"term": f"{artist_name} {clean_track}", "entity": "song", "limit": 10},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as response,
+            ):
+                if response.status in (403, 429):
+                    ITunesArtworkMetadataProvider.throttler.set_cooldown(
+                        parse_retry_after(response.headers.get("Retry-After")) or 60
+                    )
+                    return None
+                response.raise_for_status()
+                results = (await response.json(content_type=None)).get("results", [])
+        except (aiohttp.ClientError, TimeoutError, ValueError, MusicAssistantError) as err:
+            self.logger.debug("iTunes radio artwork lookup failed: %s", err)
+            return None
+
+        artist_key = create_safe_string(artist_name)
+        track_key = create_safe_string(clean_track)
+        matches = [
+            item
+            for item in results
+            if create_safe_string(item.get("artistName", "")) == artist_key
+            and create_safe_string(
+                parse_title_and_version(item.get("trackName", ""), strip_for_search=True)[0]
+            )
+            == track_key
+            and item.get("artworkUrl100")
+        ]
+        if album_name and len(matches) > 1:
+            album_key = create_safe_string(album_name)
+            matches.sort(
+                key=lambda item: create_safe_string(item.get("collectionName", "")) != album_key
+            )
+        image = (
+            str(matches[0]["artworkUrl100"]).replace("100x100bb", "600x600bb") if matches else ""
+        )
+        await self.mass.cache.set(
+            key=key,
+            data=image,
+            expiration=CACHE_EXPIRATION_RADIO_ARTWORK
+            if image
+            else CACHE_EXPIRATION_RADIO_ARTWORK_MISS,
+            category=CACHE_CATEGORY_RADIO_ARTWORK,
+        )
+        return image or None
 
     async def _is_low_resolution_artwork(self, image_url: str | None) -> bool:
         """
@@ -534,7 +570,7 @@ class RadioArtworkMixin:
         try:
             image_data = await get_image_data(self.mass, image_url, RADIO_ARTWORK_IMAGE_PROVIDER)
             dimensions = await asyncio.to_thread(self._get_image_dimensions, image_data)
-        except (AttributeError, FileNotFoundError, MusicAssistantError, OSError):
+        except AttributeError, FileNotFoundError, MusicAssistantError, OSError:
             return False
         if dimensions is None:
             return False
@@ -548,7 +584,7 @@ class RadioArtworkMixin:
         try:
             with Image.open(BytesIO(image_data)) as image:
                 return image.size
-        except (UnidentifiedImageError, OSError):
+        except UnidentifiedImageError, OSError:
             return None
 
     def _upconvert_radio_artwork(self, image_url: str) -> str:
@@ -620,6 +656,7 @@ class RadioArtworkMixin:
             except (
                 ProviderUnavailableError,
                 ResourceTemporarilyUnavailable,
+                RetriesExhausted,
                 InvalidDataError,
             ):
                 pass
@@ -689,8 +726,18 @@ class RadioArtworkMixin:
         if not metadata.images:
             return None
         for img in metadata.images:
-            if img.type == ImageType.THUMB:
+            if img.type != ImageType.THUMB:
+                continue
+            if img.remotely_accessible:
                 return MediaItemMetadata(images=UniqueList([img]))
+            # a local file reaches the stream only through the image proxy
+            proxied = MediaItemImage(
+                type=ImageType.THUMB,
+                path=self.get_image_url(img, prefer_proxy=True),
+                provider="library",
+                remotely_accessible=True,
+            )
+            return MediaItemMetadata(images=UniqueList([proxied]))
         return None
 
     async def _get_library_track_metadata(
@@ -781,11 +828,9 @@ class RadioArtworkMixin:
 
         :param track: Track to get image for.
         """
-        # Try track image
-        if track.metadata and track.metadata.images:
-            for img in track.metadata.images:
-                if img.type == ImageType.THUMB:
-                    return self.get_image_url(img, prefer_proxy=True)
+        # Try track image (which prefers the image of its album)
+        if image := track.image:
+            return self.get_image_url(image, prefer_proxy=True)
 
         # Try album image
         if track.album:

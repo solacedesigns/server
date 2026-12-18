@@ -13,13 +13,14 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.media.albums import AlbumsController
-from music_assistant.controllers.player_queues.provider_selection import (
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
+from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.helpers.provider_selection import (
     ALLOWED_PROVIDERS_ATTRIBUTE,
     allowed_providers,
     restrict_queue_item,
 )
-from music_assistant.controllers.streams.audio import StreamsAudio
-from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from tests.controllers.player_queues.test_atomic_replace import (
     NEW_TRACKS,
@@ -102,10 +103,10 @@ def test_same_catalog_other_account_is_also_excluded() -> None:
     selected = _music_provider(BUSY_INSTANCE, has_slot=True)
     excluded = _music_provider(FALLBACK_INSTANCE, has_slot=True)
     audio = StreamsAudio(_mass({BUSY_INSTANCE: selected, FALLBACK_INSTANCE: excluded}))
-    candidates = audio._get_streamdetail_candidates(
-        [_mapping(BUSY_INSTANCE)], [], set(), {BUSY_INSTANCE}
+    candidates = audio._source_selection.get_stream_providers(
+        _mapping(BUSY_INSTANCE), [BUSY_INSTANCE]
     )
-    assert [provider.instance_id for _, provider in candidates] == [BUSY_INSTANCE]
+    assert [provider.instance_id for provider in candidates] == [BUSY_INSTANCE]
 
 
 async def test_failure_on_selected_service_does_not_request_another_service() -> None:
@@ -134,8 +135,10 @@ async def test_stream_capacity_cannot_trigger_cross_provider_matching(
     queue_item.extra_attributes[ALLOWED_PROVIDERS_ATTRIBUTE] = json.dumps([BUSY_INSTANCE])
     audio = StreamsAudio(_mass({BUSY_INSTANCE: selected, FALLBACK_INSTANCE: excluded}))
     discovery = AsyncMock(return_value={FALLBACK_INSTANCE})
-    monkeypatch.setattr(audio, "_discover_alternative_provider_mappings", discovery)
-    monkeypatch.setattr(audio, "_has_alternative_match_providers", lambda _: True)
+    monkeypatch.setattr(
+        audio._source_selection, "discover_alternative_provider_mappings", discovery
+    )
+    monkeypatch.setattr(audio._source_selection, "has_alternative_match_providers", lambda *_: True)
     monkeypatch.setattr(
         AudioBuffer, "get_buffer", AsyncMock(side_effect=_limit_error(BUSY_INSTANCE))
     )
@@ -151,11 +154,13 @@ async def test_provider_only_album_does_not_merge_library_track_versions(
     """Use the selected provider's complete ordered album, not a merged library expansion."""
     ctrl = AlbumsController.__new__(AlbumsController)
     library_tracks = AsyncMock()
-    monkeypatch.setattr(ctrl, "get_library_item_by_prov_id", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr(
+        ctrl, "get_visible_library_item_by_prov_id", AsyncMock(return_value=MagicMock())
+    )
     monkeypatch.setattr(ctrl, "get_library_album_tracks", library_tracks)
     selected_tracks = [_track("first"), _track("second")]
     provider_tracks = AsyncMock(return_value=selected_tracks)
-    monkeypatch.setattr(ctrl, "_get_provider_album_tracks", provider_tracks)
+    monkeypatch.setattr(ctrl, "_cached_provider_album", provider_tracks)
     provider_item = AsyncMock(
         return_value=Album(
             item_id="album",
@@ -212,7 +217,9 @@ async def test_one_unavailable_song_does_not_replace_queue_with_partial_album() 
     unavailable.provider_mappings = {
         ProviderMapping(item_id="other", provider_domain="other", provider_instance="other")
     }
-    ctrl._media_resolver._resolve_media_items = AsyncMock(return_value=[_track("new"), unavailable])
+    ctrl._media_resolver._resolve_media_items = AsyncMock(
+        return_value=[ResolvedItem(_track("new")), ResolvedItem(unavailable)]
+    )
     with pytest.raises(MediaNotFoundError):
         await ctrl.play_media(
             "q1", _playlist(), QueueOption.REPLACE, allowed_provider_instances=["test"]

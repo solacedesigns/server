@@ -15,12 +15,12 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState, ProviderIconVariant
 
+from music_assistant.controllers.streams.constants import STREAMDETAILS_INBAND_TITLE_KEY
 from music_assistant.providers.listening_habits import (
     AMBIENT_SESSION_RESUME_GRACE_S,
     AMBIENT_SESSION_UPDATE_THRESHOLDS_S,
-    ListeningHabitsProvider,
-    STREAMDETAILS_INBAND_TITLE_KEY,
     SUPPORTED_MEDIA_TYPES,
+    ListeningHabitsProvider,
 )
 from music_assistant.providers.listening_habits.helpers import (
     DurableQueue,
@@ -34,11 +34,11 @@ from music_assistant.providers.listening_habits.helpers import (
     station_play_client_ref,
     station_playlist_url,
 )
+from music_assistant.providers.listening_habits.song_logging import SongListen
 from music_assistant.providers.listening_habits.weather import (
     snapshot_from_hass_state,
     snapshot_from_open_meteo,
 )
-from music_assistant.providers.listening_habits.song_logging import SongListen
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,9 +53,7 @@ def test_audiobooks_are_supported_listens() -> None:
     assert MediaType.AUDIOBOOK in SUPPORTED_MEDIA_TYPES
 
 
-def _playback_report(
-    *, fully_played: bool, is_playing: bool, uri: str = "track://one"
-) -> Any:
+def _playback_report(*, fully_played: bool, is_playing: bool, uri: str = "track://one") -> Any:
     """Build the small report surface exercised by the completion guard."""
     return type(
         "PlaybackReport",
@@ -71,7 +69,7 @@ def _playback_report(
 
 def test_fully_played_group_report_logs_before_queue_advance() -> None:
     """A multi-room queue may never send a later stopped/advanced report."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._last_counted = {}
 
     assert provider._should_log(_playback_report(fully_played=True, is_playing=True))
@@ -80,7 +78,7 @@ def test_fully_played_group_report_logs_before_queue_advance() -> None:
 
 def test_restarted_track_rearms_completion_guard() -> None:
     """Repeat-one can count the same URI again after a non-complete report."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._last_counted = {}
 
     assert provider._should_log(_playback_report(fully_played=True, is_playing=True))
@@ -90,13 +88,14 @@ def test_restarted_track_rearms_completion_guard() -> None:
 
 async def test_radio_stream_metadata_logs_the_matched_feed_play_once() -> None:
     """A live radio title becomes one exact station-feed listen, not a completion event."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._radio_log_inflight = set()
     provider._quality = QualityCache()
     provider._scrobbler_config = SimpleNamespace(mass_userids=(), mass_playerids=())
     provider._current_plays = {
         "player-one": {
-            "uri": "library://radio/1", "client_ref": "ma:provisional",
+            "uri": "library://radio/1",
+            "client_ref": "ma:provisional",
             "radio_identity": "thecurrent:airing-1",
             "radio_listen": SongListen(0, 0, True, 1788360000),
         }
@@ -123,6 +122,7 @@ async def test_radio_stream_metadata_logs_the_matched_feed_play_once() -> None:
     queue_data = SimpleNamespace(userid=None)
     provider.mass = SimpleNamespace(
         player_queues=SimpleNamespace(
+            player_id_for=lambda queue_id: queue_id,
             get=lambda _: queue,
             queue_data_or_none=lambda _: queue_data,
         )
@@ -155,7 +155,7 @@ async def test_radio_stream_metadata_logs_the_matched_feed_play_once() -> None:
 
 async def test_radio_metadata_callback_logs_new_match_and_not_same_title_again() -> None:
     """The callback is the radio boundary because MA never completes a live station item."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._playlist_cache = {}
     provider.logger = MagicMock()
     provider._station_plays = AsyncMock(
@@ -202,12 +202,14 @@ async def test_radio_metadata_callback_logs_new_match_and_not_same_title_again()
 def test_station_play_client_ref_matches_the_current_poller() -> None:
     """MA and the legacy station poller share one exact airing identity."""
     assert station_play_client_ref("the-current", {"play_id": "123"}) == "thecurrent:123"
-    assert station_play_client_ref("the-current", {"client_ref": "thecurrent:123"}) == "thecurrent:123"
+    assert (
+        station_play_client_ref("the-current", {"client_ref": "thecurrent:123"}) == "thecurrent:123"
+    )
 
 
 def test_marks_use_exact_play_ref_across_repeat_one_restart() -> None:
     """A repeated queue item gets a new memory target after its time resets."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._current_plays = {}
     provider._play_refs = {}
     item = SimpleNamespace(
@@ -218,7 +220,10 @@ def test_marks_use_exact_play_ref_across_repeat_one_restart() -> None:
     provider._remember_current_play("player-one", item, elapsed=44)
     first = provider._current_plays["player-one"]["client_ref"]
     provider.mass = SimpleNamespace(
-        player_queues=SimpleNamespace(get=lambda _: SimpleNamespace(current_item=item))
+        player_queues=SimpleNamespace(
+            player_id_for=lambda queue_id: queue_id,
+            get=lambda _: SimpleNamespace(current_item=item),
+        )
     )
 
     provider._on_queue_time_updated(SimpleNamespace(object_id="player-one", data=1))
@@ -231,7 +236,7 @@ def test_marks_use_exact_play_ref_across_repeat_one_restart() -> None:
 
 def test_marks_url_sits_alongside_ingest_endpoint() -> None:
     """A mounted LHS instance keeps its sub-path for marks too."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._endpoint = "https://example.org/lhs/api/ingest"
 
     assert provider._marks_url() == "https://example.org/lhs/api/marks"
@@ -239,7 +244,7 @@ def test_marks_url_sits_alongside_ingest_endpoint() -> None:
 
 async def test_ambient_session_is_inserted_refreshed_and_finalized() -> None:
     """One ambient row appears at ten minutes and receives duration updates."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._ambient_sessions = {}
     provider._last_counted = {}
     provider._weather_snapshot = AsyncMock(return_value={"weather_temperature_c": 20})
@@ -247,7 +252,7 @@ async def test_ambient_session_is_inserted_refreshed_and_finalized() -> None:
     provider._push = AsyncMock(return_value=True)
     provider._backlog = SimpleNamespace(drain=AsyncMock(), append=AsyncMock())
     provider.mass = SimpleNamespace(
-        player_queues=SimpleNamespace(get=lambda _: None),
+        player_queues=SimpleNamespace(player_id_for=lambda queue_id: queue_id, get=lambda _: None),
         get_provider_icon_data=MagicMock(return_value="data:image/svg+xml;base64,cmFpbg=="),
         metadata=SimpleNamespace(
             get_image_url=MagicMock(
@@ -275,9 +280,7 @@ async def test_ambient_session_is_inserted_refreshed_and_finalized() -> None:
         }
     )
 
-    for update_number, threshold in enumerate(
-        AMBIENT_SESSION_UPDATE_THRESHOLDS_S, start=2
-    ):
+    for update_number, threshold in enumerate(AMBIENT_SESSION_UPDATE_THRESHOLDS_S, start=2):
         report.seconds_played = threshold - 1
         await provider._handle_ambient_report(report)
         assert provider._push.await_count == update_number - 1
@@ -295,9 +298,7 @@ async def test_ambient_session_is_inserted_refreshed_and_finalized() -> None:
     assert [
         call.kwargs["duration_s"] for call in provider._build_payload.call_args_list
     ] == expected_durations
-    played_at_values = {
-        call.kwargs["played_at"] for call in provider._build_payload.call_args_list
-    }
+    played_at_values = {call.kwargs["played_at"] for call in provider._build_payload.call_args_list}
     assert len(played_at_values) == 1
     for call in provider._build_payload.call_args_list:
         assert call.kwargs["source_type"] == "ambient"
@@ -313,12 +314,14 @@ async def test_ambient_session_is_inserted_refreshed_and_finalized() -> None:
 
 async def test_short_ambient_session_is_discarded() -> None:
     """Ambient sessions below the ten-minute threshold do not become listens."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._ambient_sessions = {}
     provider._last_counted = {}
     provider._weather_snapshot = AsyncMock(return_value={})
     provider._push = AsyncMock(return_value=True)
-    provider.mass = SimpleNamespace(player_queues=SimpleNamespace(get=lambda _: None))
+    provider.mass = SimpleNamespace(
+        player_queues=SimpleNamespace(player_id_for=lambda queue_id: queue_id, get=lambda _: None)
+    )
     provider.logger = MagicMock()
     report = SimpleNamespace(
         player_id="player-one",
@@ -335,14 +338,16 @@ async def test_short_ambient_session_is_discarded() -> None:
 
 async def test_ambient_stop_and_quick_resume_keeps_session_and_duration() -> None:
     """Stop -> Play inside the grace period updates the original ambient row."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._ambient_sessions = {}
     provider._last_counted = {}
     provider._weather_snapshot = AsyncMock(return_value={})
     provider._build_payload = MagicMock(return_value={"artwork_url": "https://cover"})
     provider._push = AsyncMock(return_value=True)
     provider._backlog = SimpleNamespace(drain=AsyncMock(), append=AsyncMock())
-    provider.mass = SimpleNamespace(player_queues=SimpleNamespace(get=lambda _: None))
+    provider.mass = SimpleNamespace(
+        player_queues=SimpleNamespace(player_id_for=lambda queue_id: queue_id, get=lambda _: None)
+    )
     report = SimpleNamespace(
         player_id="player-one",
         uri="rain_mood://sound_effect/rain",
@@ -372,7 +377,7 @@ async def test_ambient_stop_and_quick_resume_keeps_session_and_duration() -> Non
 
 async def test_audiobook_chapter_crossing_logs_separate_entry() -> None:
     """Crossing a chapter end publishes that chapter under its book."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._audiobook_sessions = {}
     provider._build_payload = MagicMock(return_value={})
     provider._weather_snapshot = AsyncMock(return_value={"weather_temperature_c": 20})
@@ -410,13 +415,15 @@ async def test_audiobook_chapter_crossing_logs_separate_entry() -> None:
 
 async def test_podcast_session_logs_at_ten_minutes() -> None:
     """Podcast progress creates one session row after ten listened minutes."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._podcast_sessions = {}
     provider._last_counted = {}
     provider._weather_snapshot = AsyncMock(return_value={})
     provider._save_podcast_sessions = AsyncMock()
     provider._publish_podcast = AsyncMock()
-    provider.mass = SimpleNamespace(player_queues=SimpleNamespace(get=lambda _: None))
+    provider.mass = SimpleNamespace(
+        player_queues=SimpleNamespace(player_id_for=lambda queue_id: queue_id, get=lambda _: None)
+    )
     report = SimpleNamespace(
         player_id="web-player",
         userid="listener",
@@ -438,7 +445,7 @@ async def test_podcast_session_logs_at_ten_minutes() -> None:
 
 async def test_podcast_publish_distinguishes_episode_length_from_progress() -> None:
     """Podcast payload carries total length, heard position and completion separately."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._build_payload = Mock(return_value={})
     provider._push = AsyncMock(return_value=True)
     provider._backlog = SimpleNamespace(drain=AsyncMock())
@@ -465,7 +472,7 @@ async def test_podcast_publish_distinguishes_episode_length_from_progress() -> N
 
 async def test_completed_podcast_publish_marks_full_progress() -> None:
     """The terminal report explicitly marks the same podcast row complete."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._build_payload = Mock(return_value={})
     provider._push = AsyncMock(return_value=True)
     provider._backlog = SimpleNamespace(drain=AsyncMock())
@@ -485,7 +492,7 @@ async def test_completed_podcast_publish_marks_full_progress() -> None:
 
 async def test_unfinished_podcast_session_survives_restart(tmp_path: Path) -> None:
     """Podcast identity and progress are restored from durable provider state."""
-    provider = object.__new__(ListeningHabitsProvider)
+    provider: Any = object.__new__(ListeningHabitsProvider)
     provider._podcast_state_lock = asyncio.Lock()
     provider._podcast_state_path = str(tmp_path / "podcast-sessions.json")
     provider._podcast_sessions = {
@@ -502,7 +509,7 @@ async def test_unfinished_podcast_session_survives_restart(tmp_path: Path) -> No
     }
     await provider._save_podcast_sessions()
 
-    restored = object.__new__(ListeningHabitsProvider)
+    restored: Any = object.__new__(ListeningHabitsProvider)
     restored._podcast_state_path = provider._podcast_state_path
     restored._podcast_sessions = {}
     restored._load_podcast_sessions()
@@ -514,6 +521,7 @@ async def test_unfinished_podcast_session_survives_restart(tmp_path: Path) -> No
 
 
 def test_hass_weather_state_maps_to_ingest_schema_and_converts_units() -> None:
+    """Convert Home Assistant weather to ingest units."""
     snapshot = snapshot_from_hass_state(
         {
             "state": "lightning-rainy",
@@ -541,10 +549,18 @@ def test_hass_weather_state_maps_to_ingest_schema_and_converts_units() -> None:
 
 
 def test_open_meteo_current_maps_to_ingest_schema() -> None:
+    """Convert Open-Meteo weather to ingest fields."""
     snapshot = snapshot_from_open_meteo(
-        {"current": {"time": "2026-09-02T07:00", "temperature_2m": 14.5,
-         "apparent_temperature": 13.2, "weather_code": 61, "cloud_cover": 92,
-         "wind_speed_10m": 8.4}}
+        {
+            "current": {
+                "time": "2026-09-02T07:00",
+                "temperature_2m": 14.5,
+                "apparent_temperature": 13.2,
+                "weather_code": 61,
+                "cloud_cover": 92,
+                "wind_speed_10m": 8.4,
+            }
+        }
     )
     assert snapshot is not None
     assert snapshot["weather_condition"] == "Rainy"
@@ -553,6 +569,7 @@ def test_open_meteo_current_maps_to_ingest_schema() -> None:
 
 
 def test_hass_compact_condition_key_gets_a_readable_label() -> None:
+    """Format a compact Home Assistant condition key."""
     snapshot = snapshot_from_hass_state(
         {"state": "partlycloudy", "attributes": {"temperature": 29}}
     )
@@ -592,8 +609,8 @@ def test_quality_cache_is_bounded_and_keyed_by_uri() -> None:
     cache.remember("uri-c", "sd-c")  # type: ignore[arg-type]
 
     assert cache.recall("uri-a") is None  # evicted
-    assert cache.recall("uri-b") == "sd-b"
-    assert cache.recall("uri-c") == "sd-c"
+    assert cache.recall("uri-b") == "sd-b"  # type: ignore[comparison-overlap]
+    assert cache.recall("uri-c") == "sd-c"  # type: ignore[comparison-overlap]
     assert cache.recall(None) is None
 
 
@@ -666,7 +683,7 @@ async def test_durable_queue_depth_counts_without_parsing(tmp_path: Path) -> Non
     """
     Depth is a count, so a torn line still contributes to it.
 
-    _read_sync drops an unparseable line because it cannot be delivered.
+    _read_sync drops an unparsable line because it cannot be delivered.
     depth() must not: the status indicator is there to say "something is
     stuck", and a corrupt row is exactly that. Reporting 1 while the file
     holds 2 lines would hide the problem the indicator exists to show.

@@ -5,6 +5,7 @@
   "name": "Listening Habits",
   "description": "Pushes every play to a self-hosted Listening Habits log, with real negotiated audio quality and live stream metadata.",
   "codeowners": ["@solacedesigns"],
+  "provides": ["scrobble"],
   "multi_instance": false,
   "builtin": false,
   "requirements": []

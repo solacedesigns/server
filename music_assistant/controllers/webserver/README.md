@@ -49,32 +49,57 @@ The main orchestrator that manages:
 Handles all authentication and user management:
 
 **Database Schema:**
-- `users` - User accounts with roles (admin/user)
+- `users` - User accounts, each holding the id of a (builtin or custom) role
+- `roles` - Custom user roles (the builtin roles are defined in code and never stored)
 - `user_auth_providers` - Links users to authentication providers (many-to-many)
 - `auth_tokens` - Access tokens with expiration tracking
+- `join_codes` - Short codes (QR code or link sign-in) that are exchanged for an access token
 - `settings` - Schema version and configuration
 
 **Authentication Providers:**
-- **Built-in Provider** - Username/password authentication with bcrypt hashing
+- **Built-in Provider** - Username/password authentication with PBKDF2-HMAC-SHA256 hashing
 - **Home Assistant OAuth** - OAuth2 flow for Home Assistant users (auto-enabled when HA provider is configured)
 
 **Token Types:**
-- **Short-lived tokens**: Auto-renewing on use, 30-day sliding expiration window (for user sessions)
-- **Long-lived tokens**: No auto-renewal, 10-year expiration (for integrations/API access)
+- **Short-lived tokens**: Auto-renewing on use, 30-day sliding expiration window capped at 90 days from creation (for user sessions)
+- **Guest tokens**: Short-lived tokens of guest users get a fixed 1-day expiration instead, without renewal
+- **Long-lived tokens**: No auto-renewal, 1-year expiration (for integrations/API access)
+
+Tokens are HS256-signed JWTs ([helpers/jwt_auth.py](../../helpers/jwt_auth.py)), each backed by
+a row in `auth_tokens`. The JWT's `exp` holds the token's hard limit (the fixed expiry of guest
+and long-lived tokens, the 90-day cap of short-lived ones); the row adds the sliding expiration
+and revocation. Older non-JWT tokens are still accepted through their hash.
 
 **Security Features:**
 - Rate limiting on login attempts (progressive delays)
-- Password hashing with bcrypt and user- and server specific salts
-- Secure token generation with secrets.token_urlsafe()
+- Password hashing with PBKDF2-HMAC-SHA256 (100,000 iterations) and user- and server specific salts
+- Tokens signed with a random per-server secret
 - WebSocket disconnect on token revocation
 - Session management and cleanup
 
 **User Roles:**
+
+A role is a named set of scopes. The builtin roles are defined in code (`ROLE_SCOPES` in
+[helpers/auth_middleware.py](helpers/auth_middleware.py)) and can not be changed:
 - `ADMIN` - Full access to all commands and settings
-- `USER` - Standard access (configurable via player/provider filters)
-- `GUEST` - Read-only library access plus player/queue control
-- `SERVICE` - Standard access plus player config, reading user accounts and impersonation
-  (used by the Home Assistant integration)
+- `USER` - Standard access, including adding and managing their own music sources
+- `GUEST` - Read-only access, without player or queue control (used for the join-code
+  sessions of the party plugin, the music quiz and cast dashboards; the party and quiz
+  commands a guest may run check guest access themselves). A guest's browser player plays and
+  shows what is playing, but its Sendspin connection is forwarded without the controls that its
+  account may not use.
+- `SERVICE` - Standard access plus player config, reading user accounts and impersonation,
+  but no music sources of its own (used by the Home Assistant integration)
+
+Admins can add custom roles (`auth/role/create`, `auth/role/update`, `auth/role/delete`),
+which are stored in the `roles` table and kept in memory for the scope checks. A custom role
+is a household member: it always holds the read scopes of a guest plus player and queue
+control, and the scopes its granted scopes are of no use without. The scopes that reach
+into accounts, the private things of other members or the server itself (`users.manage`,
+`users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
+`system.manage`) stay with the builtin admin role. The live sessions of a user are closed
+when its role, or the scopes of its custom role, change, so its clients reconnect with the
+new scopes. The last enabled admin can not lose the admin role, be disabled or be deleted.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 
@@ -86,7 +111,7 @@ Manages WebRTC-based remote access for external connectivity:
 - **Remote ID**: Unique identifier (format: `MA-XXXX-XXXX`) for connecting to specific instances
 
 **How it works:**
-1. Remote access can be enabled regardless of Home Assistant Cloud subscription
+1. Remote access can be enabled regardless of Home Assistant Link subscription
 2. A unique Remote ID is generated and stored in config
 3. The gateway connects to the signaling server and registers with the Remote ID
 4. Remote clients (PWA or mobile apps) connect via WebRTC using the Remote ID
@@ -94,29 +119,30 @@ Manages WebRTC-based remote access for external connectivity:
 
 **Connection Modes:**
 
-- **Basic Mode** (default, no HA Cloud required):
+- **Basic Mode** (default, no HA Link required):
   - Uses public STUN servers (Home Assistant, Google, Cloudflare)
   - Works in most network configurations
   - May not work behind complex NAT setups or corporate firewalls
   - Free for all users
 
-- **Optimized Mode** (with HA Cloud subscription):
-  - Uses Home Assistant Cloud STUN/TURN servers
+- **Optimized Mode** (with HA Link subscription):
+  - Uses Home Assistant Link STUN/TURN servers
   - Reliable connections in all network configurations
   - TURN relay servers ensure connectivity even in restrictive networks
-  - Requires active Home Assistant Cloud subscription
+  - Requires active Home Assistant Link subscription
 
 **Key features:**
 - Automatic reconnection on signaling server disconnect
 - Multiple concurrent WebRTC sessions supported
 - No port forwarding required
 - End-to-end encryption via WebRTC (DTLS-SRTP)
-- Automatic mode switching when HA Cloud status changes
+- Automatic mode switching when HA Link status changes
 
 ### 4. WebSocket Client Handler ([websocket_client.py](websocket_client.py))
 
 Manages individual WebSocket connections:
-- Authentication enforcement (auth or login command must be first)
+- Authentication enforcement (Ingress connections are signed in from the HA headers; on others
+  only public commands run before a successful `auth` command)
 - Command routing and response handling
 - Event subscription and broadcasting
 - Connection lifecycle management
@@ -126,7 +152,7 @@ Manages individual WebSocket connections:
 
 **Helpers ([helpers/auth_middleware.py](helpers/auth_middleware.py)):**
 - Request authentication for HTTP endpoints, called per handler (there is no aiohttp middleware)
-- User context management (thread-local storage)
+- User context management (contextvars)
 - Ingress detection (Home Assistant add-on)
 - Token extraction from Authorization header
 
@@ -136,16 +162,24 @@ Manages individual WebSocket connections:
 - Home Assistant OAuth provider
 - Rate limiting implementation
 
+**Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
+- Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once
+- How a client reaches the server (`AuthTransport`: direct, Remote Access or Ingress)
+- PKCE S256 verification of client code verifiers
+
 ## Authentication System
 
 ### First-Time Setup Flow
 
 1. **Initial State**: No users exist
-2. **Setup Required**: User is redirected to `/setup`
-3. **Admin Creation**: User creates the first admin account with username/password
-4. **Setup completes** User gets redirected to the frontend
-5. **Onboarding wizard** The frontend shows the onboarding wizard if it detects 'onboard_done' is False
-4. **Onboarding Complete**: User completes onboarding and the `onboard_done` flag is set to `true`
+2. **Setup Required**: User is redirected to `/setup`, which serves the frontend; the query string
+   travels along so a client's `return_url` and `device_name` survive a reload
+3. **Admin Creation**: The frontend opens its setup wizard on the "Create your account" step,
+   which posts username, password and display name to `POST /setup`; the server creates the
+   first admin and answers with a token (or, for a trusted `return_url`, where to hand it back)
+4. **Onboarding wizard** The frontend signs in with the token and continues the wizard on the
+   same page; `POST /setup` answers 409 from then on
+5. **Onboarding Complete**: User completes onboarding and the `onboard_done` flag is set to `true`
 
 ### First-Time Setup Flow when HA Ingress is used
 
@@ -165,39 +199,81 @@ Manages individual WebSocket connections:
 
 ### Login Flow (Home Assistant OAuth)
 
-1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...`
-2. **Redirect to HA**: User is redirected to Home Assistant OAuth consent page
-3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state
-4. **Token Exchange**: Code exchanged for HA access token
-5. **User Lookup/Creation**: User found or created with HA provider link
-6. **Token Generation**: MA token created and returned via redirect with `code` parameter
-7. **Client Handling**: Client extracts token from URL and stores it
+1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the
+   `auth/authorization_url` command) starts a pending sign-in and answers with the Home Assistant
+   `authorization_url` (the command also returns its `state` and `expires_at`). A start while 100
+   sign-ins are pending is refused (HTTP 429 on the HTTP route)
+2. **Authorize in HA**: The client opens that URL and the user signs in to Home Assistant. The
+   server sends its own PKCE pair to Home Assistant on every sign-in, and uses the origin of the
+   callback URL as `client_id`
+3. **OAuth Callback**: HA redirects back to `/auth/callback` with code and state, on the
+   External URL when the sign-in started there or over Remote Access (judged by the return URL,
+   or for a native app by how its websocket connection came in), else on the base URL
+   (`WebserverController.get_auth_callback_base`)
+4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
+   as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
+5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
+   is linked to the MA user with the same username, or a new user is created (when
+   self-registration allows it). Linking by username is refused for a service account or the
+   reserved system account, for an account already linked to another external account, and for an
+   administrator when the HA user is not one or its role can not be read. A refused link fails the
+   sign-in and creates no second account. An HA user with the reserved system username gets no
+   account
+6. **Token Generation**: A short-lived MA token is created and the callback answers with
+   [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
+   the `return_url` with the token appended as `code` parameter
+7. **Client Handling**: The page asks for consent first when `return_url` is valid but not
+   trusted. Trusted are the same origin, localhost, a private network address, the configured
+   base URL and External URL, and the allowlisted Home Assistant and app URLs (see
+   `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
+   A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
+   its opener (an `oauth_success` message) and closes; otherwise the page navigates to
+   `return_url` (`/` when none or an invalid one was given), where the client reads the token
+   from the `code` parameter
 
-### Remote Client OAuth Flow
+### Login Flow (Home Assistant OAuth, remote app)
 
-For remote clients (PWA over WebRTC), OAuth requires special handling since redirect URLs can't point to localhost:
+The remote app (app.music-assistant.io, or the mobile app over Remote Access) can sign in with
+Home Assistant without an External URL. The login token never travels in a URL on this path.
 
-1. **Request Session**: Remote client calls `auth/authorization_url` with `for_remote_client=true`
-2. **Session Created**: Server creates a pending OAuth session and returns session_id and auth URL
-3. **User Opens Browser**: Client opens auth URL in system browser
-4. **OAuth Flow**: User completes OAuth in browser
-5. **Token Stored**: Server stores token in pending session (using special return URL format)
-6. **Polling**: Client polls `auth/oauth_status` with session_id
-7. **Token Retrieved**: Once complete, client receives token and can authenticate
+1. **Initiate OAuth**: Over its Remote Access connection the client calls
+   `auth/authorization_url` with `redirect_target: "app"`, a PKCE `code_challenge` and
+   `code_challenge_method: "S256"`. This is only allowed when the connection really comes from the
+   Remote Access gateway (it is the connection the gateway opened for the live session that its
+   `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
+   `auth/providers`. For Home Assistant that is when it reports an external or Home Assistant
+   Cloud URL, or the configured `hass` URL is public: the user's browser must reach it
+2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` (no
+   `provider_id`, the sign-in is found by its `state`) and the Home Assistant `client_id` is
+   `https://app.music-assistant.io`
+3. **Callback page**: HA redirects to that page, which hands `code` and `state` to the app window
+   or, for an `n.` state (a `musicassistant://` return URL), to the mobile app
+4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
+   connection. The server takes the pending sign-in (single use), checks the verifier against the
+   challenge, exchanges the code with Home Assistant using its own PKCE verifier, resolves the
+   user like the regular flow (self-registration and disabled users included) and answers like
+   `auth/login`. Failed exchanges are throttled per connection
+
+A client that sends no challenge keeps the regular flow, including the External URL callback
+over Remote Access.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
 When running as a Home Assistant add-on:
 - A dedicated webserver TCP site is hosted (on port 8094) bound to the internal HA docker network only
 - Ingress requests include HA user headers (`X-Remote-User-ID`, `X-Remote-User-Name`)
-- Users are auto-created on first access
+- Users are linked by username or created on first access, with the same refusals as the OAuth
+  flow (step 5 above); a refused request is not signed in
+- A user whose Music Assistant account is disabled is refused
 - No password required (authentication handled by HA)
 - System user created for HA integration communication
 
 ### WebSocket Authentication
 
 1. **Connection Established**: Client connects to `/ws`
-2. **Auth Command Required**: First command must be `auth` with token
+2. **Auth Command Required**: Until an `auth` command with a valid token succeeds, only public
+   commands (such as `auth/login`) are accepted. Ingress connections skip this step: they are
+   signed in from the HA headers on connect
 3. **Token Validation**: Token validated and user context set
 4. **Authenticated Session**: All subsequent commands executed in user context
 5. **Auto-Disconnect**: Connection closed on token revocation or user disable
@@ -246,7 +322,7 @@ Remote access enables users to connect to their Music Assistant instance from an
 1. **Initialization**:
    - Remote access is enabled by user in settings
    - Remote ID generated/retrieved from config
-   - HA Cloud status checked (determines mode)
+   - HA Link status checked (determines mode)
    - Gateway connects to signaling server with appropriate ICE servers
    - Remote ID registered with signaling server
 
@@ -276,9 +352,22 @@ two kinds of handlers:
   - `live_announcement`: the live announcement route on the local webserver
 - **Served in-process**: handled by the gateway itself, without a local WebSocket
   - `http_proxy`: proxied HTTP requests (album art and other assets)
+- **Registered by a provider**: a `ws:<name>:<unique id>` channel is bridged to the WebSocket
+  route registered with `register_dynamic_route(..., webrtc_channel=<name>)`. The MilkDrop
+  visualizer registers `milkdrop_visualizer` this way. The registration lives on the webserver,
+  so it holds whether remote access is on or not and survives a gateway restart; the gateway
+  looks the name up each time a channel opens, and only for a session whose API channel has
+signed in. Only the name picks the route, the unique id
+  lets one session hold several of these channels at once. A label with an unknown name or no
+  id is refused, also when it is the first channel of the session. The route authenticates
+  the client itself, as it does for a local connection.
 
 When one of these channels or its local WebSocket closes, only that channel is torn down and
 the session stays up.
+
+A `sendspin` channel is bridged once the session's API channel is signed in, and the
+permissions of that user decide which controls its player gets. A channel that opens before
+the sign-in waits up to 10 seconds for it and is closed when it does not come.
 
 The client's own API channel has no fixed label: the **first** channel with a label the server
 does not recognise becomes the API channel (the frontend labels it `ma-api`) and is bridged to
@@ -308,10 +397,17 @@ only 64 KiB when it advertises nothing. On `http_proxy` that bounds the binary b
 therefore has to expect chunking well before the cap: pieces are 64 KiB by preference, sized
 down only when the cap cannot fit that much base64 plus the frame's JSON envelope.
 
+A client may split an oversized command on `ma-api` into the same frames, sent in order and one
+message at a time, and the gateway reassembles them before forwarding. A chunk frame out of
+sequence, one that does not decode, or a message of 4 MiB or more closes the session, since the
+local WebSocket would reject a message that large. Servers without this reassembly close the
+session on any chunk frame, so a client should only chunk what the channel could not carry whole.
+
 **Adding a new label** is not backwards compatible by itself: servers from before the routing
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
-from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`. Bump
+from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`, `ws:`
+channels `>= 134`. Bump
 `API_SCHEMA_VERSION` ([constants.py](../../constants.py)) when adding a label and gate the
 client on the new value.
 
@@ -333,15 +429,15 @@ Most connections succeed with public STUN servers alone, but they may fail in:
 - Corporate firewalls that block UDP
 - Networks with restrictive firewall policies
 
-**Optimized Mode (HA Cloud):**
-- STUN/TURN servers provided by Home Assistant Cloud
+**Optimized Mode (HA Link):**
+- STUN/TURN servers provided by Home Assistant Link
 - Includes TURN relay servers for guaranteed connectivity
 
 ### Availability
 
 Remote access is available to all users:
 - **Basic Mode**: Always available, no subscription required
-- **Optimized Mode**: Requires active Home Assistant Cloud subscription
+- **Optimized Mode**: Requires active Home Assistant Link subscription
 
 ### API Endpoints
 
@@ -383,8 +479,8 @@ HTTP Request → Webserver → Command Handler → Response
 ```
 WebSocket Connect → WebsocketClientHandler
                            |
-                           ├─ First command: auth → Validate token → Set user context
-                           └─ Subsequent commands → Check auth/role → Execute → Respond
+                           ├─ auth command → Validate token → Set user context
+                           └─ Other commands → Check auth/scope → Execute → Respond
 ```
 
 ### Remote WebRTC Request Flow
@@ -395,21 +491,73 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
                                          └─ Message forwarding (bidirectional)
 ```
 
+### What a Client Receives
+
+Every result, error and event goes to a client serialized inside `api_output_context`
+([helpers/api_output.py](helpers/api_output.py)): the websocket serializes in an executor thread
+(or inline for an event), the `/api` route and its error responses inline. While it is bound, the
+`__post_serialize__` hooks of the models inject image proxy ids, localize texts for the locale of
+the client and name each queue by the id of its player (`player_id_for` of the player queues
+controller): `PlayerQueue.queue_id`, `QueueItem.queue_id`, `PlayerQueueConfig.queue_id`,
+`PlayerMedia.source_id` and `Player.active_source`. The websocket sends an event about a queue
+with the id of its player as `object_id`, and filters it on that id. Inside the server a queue
+keeps its own id: the context is bound only around the serialization, and only the task (or
+thread) that serializes gets player ids, so a task started meanwhile still saves a queue under
+its own id. Ids that devices hold, such as the queue id in a stream URL, are not mapped.
+
+The text of an error is not a model, so it gets no hook: code that raises an error for a client
+names the queue by its player itself. The websocket sends the text of an unexpected error as it
+is, and a command for a queue the server does not hold fails with the id of that queue as its
+text; `client_error_text` gives that text with the id of the player.
+
+### Browser and App Players
+
+The web player of the frontend and the local player of the mobile app are Sendspin clients that
+only reach the webserver. The webserver forwards their Sendspin connection to the built-in
+Sendspin server: the `/sendspin` route ([sendspin_proxy.py](sendspin_proxy.py)) for a direct or
+Ingress client, the `sendspin` data channel for a remote access session.
+
+Such a player belongs to the browser or app it runs in. Its own session may always use it, also
+when its user has a player filter or is a guest who listens in on a party. For that, the
+webserver binds the player to the API connections of the same browser or app:
+
+1. While it forwards a Sendspin connection, the webserver keeps its own connection to the
+   Sendspin server on record, together with what tells the API connections of that browser or
+   app: the access token on `/sendspin`, the Home Assistant user and browser key over Ingress,
+   the session over remote access (its API connection is the one the gateway opened for it).
+2. The Sendspin provider reports every client that connects to its server, with the socket
+   address it connected from.
+3. When that is the address a forwarded connection was dialed from, the player is kept on the
+   record of that connection and bound to the API connections of that browser or app.
+4. An API connection of that browser or app that signs in while the forwarded connection lasts
+   is bound to the player on that record. So a browser or app keeps its player when its API
+   connection reconnects, or when it opens another one, such as a second tab. Over remote access
+   the player stays with its session: a second tab is a session of its own, and a session ends
+   together with its API channel.
+
+The binding follows the connection a player came in over, so a client that connects to the
+Sendspin server directly is bound to nothing.
+
 ## Security Considerations
 
 ### Authentication
 
-- **Mandatory authentication**: All API access requires authentication (except Ingress)
-- **Secure token generation**: Uses `secrets.token_urlsafe(48)` for cryptographically secure tokens
-- **Password hashing**: bcrypt with user-specific salts
+- **Mandatory authentication**: All API access requires authentication, except Ingress and the
+  few public commands marked `authenticated=False` (such as `auth/login`)
+- **Signed tokens**: HS256 JWTs signed with a random per-server secret, each backed by an `auth_tokens` row so it can be revoked
+- **Password hashing**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
 - **Rate limiting**: Progressive delays on failed login attempts
-- **Token expiration**: Both short-lived (30 days sliding) and long-lived (10 years) tokens supported
+- **Token expiration**: Short-lived (30 days sliding, 90 days max), guest (1 day) and long-lived (1 year) tokens supported
 
 ### Authorization
 
-- **Role-based access**: Admin vs User roles
-- **Command-level enforcement**: API commands can require specific roles
-- **Player/Provider filtering**: Users can be restricted to specific players/providers
+- **Role-based access**: Each user holds one (builtin or custom) role, which grants its scopes
+- **Command-level enforcement**: API commands can require a specific scope
+- **Player filtering**: Users can be restricted to specific players. The player of their own
+  browser or app is always available to them
+  ([Browser and App Players](#browser-and-app-players)). Which music sources a
+  user may see is not set on the user: it follows from the owner and sharing on each source
+  (`config/providers/set_access`)
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
 
 ### Network Security
@@ -427,9 +575,11 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 
 ### Data Protection
 
-- **Token storage**: Only hashed tokens stored in database
-- **Password storage**: bcrypt with user-specific salts
-- **Session cleanup**: Expired tokens automatically deleted
+- **Token storage**: `auth_tokens` stores only a SHA-256 hash of each token; the Home Assistant
+  integration token is kept in plain text in `settings`, so it can be announced again
+- **Password storage**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
+- **Session cleanup**: Expired tokens are deleted when used, and a daily cleanup removes expired
+  short-lived tokens
 - **User disable**: Immediate disconnect of all user sessions
 
 ## Development Guide
@@ -437,18 +587,38 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 ### Adding New Authentication Providers
 
 1. Create provider class inheriting from `LoginProvider` in [helpers/auth_providers.py](helpers/auth_providers.py)
-2. Implement required methods: `authenticate()`, `get_authorization_url()` (if OAuth), `handle_oauth_callback()` (if OAuth)
-3. Register provider in `AuthenticationManager._setup_login_providers()`
-4. Add provider configuration to webserver config entries if needed
+2. Implement the abstract members: the `provider_type` property (its `AuthProviderType`), the
+   `requires_redirect` property and `authenticate(credentials)`, which returns an `AuthResult`
+3. Override the optional members where needed: `build_authorization_url(pending)`,
+   `complete_authorization(pending, params)` and `supports_remote_app()` for a redirect (OAuth)
+   provider, and
+   `allow_self_registration` (default `False`), which the provider checks itself before it
+   creates an account for a user signing in for the first time
+4. Register provider in `AuthenticationManager._setup_login_providers()`, passing its
+   configuration as a `LoginProviderConfig` (subclass it for provider-specific keys, see
+   `HomeAssistantProviderConfig`)
 
 ### Adding New API Endpoints
 
 1. Define route handler in [controller.py](controller.py) (for HTTP endpoints)
 2. Use `@api_command()` decorator for WebSocket commands (in respective controllers)
-3. Specify authentication requirements: `authenticated=True` and/or `required_scope=Scope.<SCOPE>`
+3. Specify authentication requirements: `authenticated=True` and/or `required_scope=Scope.<SCOPE>` (or a tuple of scopes, one of which the caller needs)
 4. Optionally set `allow_impersonation=True` to let callers execute the command on behalf of
    another user via the injected `user` argument (requires the `users.impersonate` scope
-   when targeting another user)
+   when targeting another user). The impersonated user must hold the command's
+   `required_scope` as well, so impersonation never grants more than that user's own role.
+   Inside the handler, `get_current_user()` is the impersonated user; any music provider
+   resolved for the caller must be one of that user's music sources
+   (`mass.music.get_visible_provider` / `resolve_visible_provider`, which leave the other
+   provider types unrestricted), never the plain `mass.get_provider` lookup
+5. Give an argument that takes a player or queue id one of the names in `PLAYER_ID_ARGUMENTS`
+   ([helpers/api.py](../../helpers/api.py)). A player keeps answering to its legacy ids, and
+   it is in those arguments that every API transport resolves them before the handler runs.
+   An argument that takes a queue also needs its name in `QUEUE_ID_ARGUMENTS`: a client names
+   a queue by the id of its player, and only an argument named there reaches the handler with
+   the id of that player's queue.
+   `source` and `source_id` are the exception: they also take source ids that are no queue,
+   so the players controller resolves them, not the dispatcher
 
 ### Testing Authentication
 
@@ -463,6 +633,7 @@ Remote Client → WebRTC Data Channel → Gateway → Local WebSocket API
 ```python
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 
+
 @api_command("my_command")
 async def my_command():
     user = get_current_user()
@@ -475,6 +646,7 @@ async def my_command():
 ```python
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_token
 
+
 @api_command("my_command")
 async def my_command():
     token = get_current_token()
@@ -485,14 +657,36 @@ async def my_command():
 ```python
 from music_assistant_models.auth import Scope
 
+
 @api_command("admin_only_command", required_scope=Scope.CONFIG_CORE_WRITE)
 async def admin_command():
     # Only users whose role grants the config.core.write scope can call this
     pass
 ```
 
+A tuple of scopes (`required_scope=(Scope.CONFIG_PROVIDERS_OWN, Scope.LIBRARY_WRITE)`) means the
+caller needs one of them. `required_scope=Scope.ALL` (`*`) means administrators only: only the
+builtin admin role holds it, and a custom role can not be granted it.
+
 Scopes are granted to users through their role, see `ROLE_SCOPES` in
 [helpers/auth_middleware.py](helpers/auth_middleware.py) for the builtin role definitions.
+
+**Starting work that outlives a command:**
+The calling user is held in ContextVars, and every task, timer and server connection handler
+keeps the context it is created in. A listener, reconnect or server started inside a user's
+command would act as that user for as long as it runs: the commands it later sends for a device
+would be logged as that user, checked against their player access, and playback it starts would
+be theirs. Start such work inside `system_auth_context()`, so it runs as the server:
+```python
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+
+with system_auth_context():
+    self._listen_task = self.mass.create_task(self._listen())
+```
+
+Event subscribers, provider (re)loads, discovery callbacks, and the `on_attach` and
+`on_config_updated` hooks the players controller calls when it attaches a protocol or applies its
+saved settings already run as the server.
 
 ### Database Migrations
 
@@ -509,7 +703,7 @@ When modifying the auth database schema:
 3. **Test Gateway**: Check logs for "Starting remote access in basic/optimized mode" message
 4. **Test Connection**: Use PWA with Remote ID to connect externally
 5. **Monitor Sessions**: Check `remote_access/info` command for status and mode
-6. **Test Mode Switching**: Enable/disable HA Cloud and verify automatic mode switching
+6. **Test Mode Switching**: Enable/disable HA Link and verify automatic mode switching
 
 ## File Structure
 
@@ -519,11 +713,15 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── websocket_client.py                 # WebSocket client handler
+├── sendspin_proxy.py                   # Authenticated WebSocket proxy to the Sendspin server
 ├── api_docs.py                         # API documentation generator
 ├── README.md                           # This file
 ├── helpers/
+│   ├── api_output.py                   # Resolvers that shape what a client receives
 │   ├── auth_middleware.py              # HTTP/WebSocket auth helpers
-│   └── auth_providers.py               # Authentication providers
+│   ├── auth_providers.py               # Authentication providers
+│   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification
+│   └── ssl.py                          # SSL certificate helpers
 └── remote_access/
     ├── __init__.py                     # Remote access manager
     └── gateway.py                      # WebRTC gateway implementation

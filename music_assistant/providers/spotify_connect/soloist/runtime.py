@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final
 
 import aiofiles
-from aiohttp import ClientError, ClientTimeout, ClientWebSocketResponse, WSMsgType
+from aiohttp import ClientError, ClientTimeout, ClientWebSocketResponse, ClientWSTimeout, WSMsgType
 from mashumaro import DataClassDictMixin
 from mashumaro.exceptions import InvalidFieldValue, MissingField
 from music_assistant_models.errors import MusicAssistantError
@@ -57,6 +57,29 @@ WS_PORT_FILE: Final[str] = "ws.port"
 
 # soloist exits with this code once its build passed the 90-day expiry.
 EXIT_CODE_BUILD_EXPIRED: Final[int] = 10
+
+# The engine allows one daemon per data directory and refuses to start otherwise,
+# exiting with a plain code 1 - its message is the only way to tell that case
+# apart from any other startup failure.
+DATA_DIR_BUSY_MARKER: Final[str] = "another session is running"
+# A daemon that cannot log in advertises itself for pairing instead of failing,
+# and then sits there until the startup budget runs out. The engine reports no
+# other way that a stored session is gone.
+UNPAIRED_MARKER: Final[str] = "waiting for login"
+# A sign-in Spotify turns down leaves the daemon running and silent, with no
+# event and no exit: the line is its only report. Seen as a one-off that the
+# very next daemon did not repeat, so it fails the item, not the pairing.
+LOGIN_FAILED_MARKER: Final[str] = "login failed"
+# The engine erases a stored login Spotify refuses for good; from then on every
+# --single-track run prints this and exits at once. Only pairing again cures it.
+NO_STORED_LOGIN_MARKER: Final[str] = "requires stored credentials"
+# the known engine lines, recorded when they appear to tell what went wrong
+KNOWN_ENGINE_MESSAGES: Final = (
+    LOGIN_FAILED_MARKER,
+    UNPAIRED_MARKER,
+    DATA_DIR_BUSY_MARKER,
+    NO_STORED_LOGIN_MARKER,
+)
 
 # platform.machine() values mapped to the CDN artifact architecture;
 # anything else has no official build and is rejected.
@@ -85,6 +108,9 @@ _DOWNLOAD_CHUNK_SIZE: Final[int] = 64 * 1024
 # 14 days ahead of that so there is a comfortable update window.
 _BUILD_EXPIRY_SECONDS: Final[int] = 90 * 24 * 3600
 _REFRESH_AGE_SECONDS: Final[int] = 76 * 24 * 3600
+# An older build is replaced at the next check whatever its age, so every install
+# runs the version the backends are built and tested against.
+_MIN_BUILD_VERSION: Final[tuple[int, ...]] = (2, 0)
 
 # ELF identity per architecture: (EI_CLASS, e_machine).
 _ELF_IDENT: Final[dict[str, tuple[int, int]]] = {
@@ -109,7 +135,7 @@ _HEAD_TIMEOUT: Final[float] = 30.0
 
 # --version output is free-form text (the docs give no schema); fish out a
 # version token and a build timestamp defensively. Observed 1.3.7 output:
-# "soloist 1.3.7.345 build 1787077868 (20260818) (gb24005ef46) (linux/aarch64)"
+# "soloist 1.3.7.345 build 1787077868 (20260818) (gb24005ef46) (linux/aarch64)"  # noqa: ERA001
 # — the build timestamp is a unix epoch; an ISO-like date is kept as fallback.
 _VERSION_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)*)\b")
 _BUILD_EPOCH_RE: Final[re.Pattern[str]] = re.compile(r"\bbuild\s+(\d{9,11})\b")
@@ -378,12 +404,13 @@ class SoloistBinaryManager:
 
     async def ensure_fresh(self, consent: bool, *, force: bool = False) -> Path:
         """
-        Return a validated soloist binary, refreshing it when it is (close to) expiry.
+        Return a validated soloist binary, refreshing it when it is (close to) expiry or outdated.
 
         Builds expire 90 days after their build date: an installed build that
-        already expired is replaced immediately, one nearing expiry only when
-        the CDN offers a different build. When the refresh fails (e.g. offline)
-        a still-valid binary is returned with a warning instead.
+        already expired is replaced immediately, one nearing expiry or older than
+        the minimum supported version only when the CDN offers a different build.
+        When the refresh fails (e.g. offline) a still-valid binary is returned
+        with a warning instead.
 
         :param consent: Whether the user consented to downloading from Spotify's
             CDN. Without consent a still-valid installed binary is returned
@@ -494,9 +521,9 @@ class SoloistBinaryManager:
         )
 
     def _due_for_update(self) -> bool:
-        """Return whether the installed build is old enough to look for an update."""
+        """Return whether the installed build is old or outdated enough to look for an update."""
         metadata = self._read_metadata()
-        if metadata is None:
+        if metadata is None or _below_min_version(metadata.version):
             return True
         anchor = metadata.build_timestamp or metadata.installed_at
         return (time.time() - anchor) >= _REFRESH_AGE_SECONDS
@@ -739,11 +766,14 @@ class SoloistClient:
         """Whether the events WebSocket is currently connected."""
         return self._ws is not None and not self._ws.closed
 
-    async def wait_until_ready(self, timeout: float = 30.0) -> bool:
+    async def wait_until_ready(
+        self, timeout: float = 30.0, poll_interval: float = _ENDPOINT_POLL_INTERVAL
+    ) -> bool:
         """
         Poll the daemon's data directory until the WebSocket endpoint is published.
 
         :param timeout: Maximum seconds to wait for the endpoint files.
+        :param poll_interval: Seconds between two looks at the endpoint files.
         :return: True once the endpoint is known, False if the timeout elapses.
         """
         loop = asyncio.get_running_loop()
@@ -753,7 +783,7 @@ class SoloistClient:
                 return True
             if loop.time() >= deadline:
                 return False
-            await asyncio.sleep(_ENDPOINT_POLL_INTERVAL)
+            await asyncio.sleep(poll_interval)
 
     async def listen_events(self, on_event: EventCallback) -> None:
         """
@@ -778,7 +808,12 @@ class SoloistClient:
         ws: ClientWebSocketResponse | None = None
         try:
             async with self.mass.http_session.ws_connect(
-                f"ws://{host}:{port}/", heartbeat=_WS_HEARTBEAT
+                f"ws://{host}:{port}/",
+                heartbeat=_WS_HEARTBEAT,
+                # the daemon is often already gone when this closes (a
+                # single-track run exits at its item's end); the default 10s
+                # close-handshake wait would stall every teardown by that much
+                timeout=ClientWSTimeout(ws_close=1.0),
             ) as ws:
                 self._ws = ws
                 self.logger.debug("Connected to the soloist websocket at %s:%s", addr, port)
@@ -934,7 +969,7 @@ class SoloistClient:
         if (model := _EVENT_MODELS.get(event_type)) is not None:
             try:
                 data = model.from_dict(payload)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - see the comment below
                 # tolerance to malformed events is a hard requirement: whatever
                 # the decode error, log it and keep the stream alive
                 self.logger.debug("Ignoring malformed %s event: %s (%s)", event_type, raw, err)
@@ -1030,7 +1065,7 @@ def _validate_download_url(url: str) -> None:
 
 def _extract_binary_from_archive(archive_path: Path, dest_path: Path) -> None:
     """
-    Validate the release archive and extract its single soloist binary (blocking).
+    Validate the release archive and extract its soloist binary (blocking).
 
     :raises InvalidArchiveError: The archive is corrupt, unsafe, or does not
         contain exactly one regular ``soloist`` file.
@@ -1045,15 +1080,17 @@ def _extract_binary_from_archive(archive_path: Path, dest_path: Path) -> None:
                     raise InvalidArchiveError(f"unsafe path in soloist archive: {member.name}")
                 if member.isdir():
                     continue
+                total_size += member.size
+                if total_size > _MAX_EXTRACTED_SIZE:
+                    raise InvalidArchiveError("soloist archive exceeds the extracted size limit")
+                # the release ships docs (CHANGELOG.md, THIRD_PARTY_LICENSES.txt) next to
+                # the binary, so we skip siblings instead of refusing the whole archive
+                if name.name != "soloist":
+                    continue
                 if not member.isreg():
                     raise InvalidArchiveError(
                         f"unsupported member type in soloist archive: {member.name}"
                     )
-                total_size += member.size
-                if total_size > _MAX_EXTRACTED_SIZE:
-                    raise InvalidArchiveError("soloist archive exceeds the extracted size limit")
-                if name.name != "soloist":
-                    raise InvalidArchiveError(f"unexpected file in soloist archive: {member.name}")
                 if binary_member is not None:
                     raise InvalidArchiveError("soloist archive contains multiple binaries")
                 binary_member = member
@@ -1095,6 +1132,13 @@ def _consume_install_result(fut: asyncio.Future[str]) -> None:
 def _build_expired(build_timestamp: float | None) -> bool:
     """Return whether a build timestamp (when known) has passed the 90-day expiry."""
     return build_timestamp is not None and build_timestamp + _BUILD_EXPIRY_SECONDS <= time.time()
+
+
+def _below_min_version(version: str | None) -> bool:
+    """Return whether a known build version is older than the minimum supported one."""
+    if not version:
+        return False
+    return tuple(int(part) for part in version.split(".")) < _MIN_BUILD_VERSION
 
 
 def _parse_version_token(version_output: str) -> str | None:

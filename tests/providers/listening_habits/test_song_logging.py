@@ -65,6 +65,7 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     provider._backlog = SimpleNamespace(drain=AsyncMock(), append=AsyncMock())
     provider.mass = SimpleNamespace(
         player_queues=SimpleNamespace(
+            player_id_for=lambda queue_id: queue_id,
             get=lambda queue_id: queue if queue_id == "player" else None,
             queue_data_or_none=lambda _: SimpleNamespace(userid="user"),
         ),
@@ -181,7 +182,7 @@ def test_no_initial_credit_for_attaching_mid_song() -> None:
 async def test_track_logs_at_minute_without_waiting_for_completion(rig: SimpleNamespace) -> None:
     """One-minute promotion retains its ref for later completion reports."""
     rig.tick(30, 30)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig)))
+    await rig.provider.on_media_item_played(report(rig))
     assert rig.provider._push.await_count == 0
     ref = rig.provider._current_plays["player"]["client_ref"]
     rig.tick(59, 59)
@@ -193,22 +194,18 @@ async def test_track_logs_at_minute_without_waiting_for_completion(rig: SimpleNa
     assert rig.provider._build_payload.call_args.kwargs["client_ref"] == ref
     assert rig.provider._build_payload.call_args.kwargs["played_at"].timestamp() == 1_800_000_000
     rig.tick(230, 230)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig, completed=True)))
+    await rig.provider.on_media_item_played(report(rig, completed=True))
     rig.tick(240, 240, PlaybackState.IDLE)
-    await rig.provider._on_media_item_played(
-        SimpleNamespace(data=report(rig, playing=False, completed=True))
-    )
+    await rig.provider.on_media_item_played(report(rig, playing=False, completed=True))
     assert rig.provider._push.await_count == 1
 
 
 async def test_short_completed_song_does_not_bypass_minute(rig: SimpleNamespace) -> None:
     """The explicitly requested minute is not replaced with a completion fallback."""
     rig.tick(25, 25)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig, completed=True)))
+    await rig.provider.on_media_item_played(report(rig, completed=True))
     rig.tick(30, 30, PlaybackState.IDLE)
-    await rig.provider._on_media_item_played(
-        SimpleNamespace(data=report(rig, playing=False, completed=True))
-    )
+    await rig.provider.on_media_item_played(report(rig, playing=False, completed=True))
     assert rig.provider._push.await_count == 0
 
 
@@ -216,11 +213,11 @@ async def test_failed_song_uses_durable_backlog_once(rig: SimpleNamespace) -> No
     """A failed first push queues its payload without creating another completion row."""
     rig.provider._push.return_value = False
     rig.tick(30, 30)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig)))
+    await rig.provider.on_media_item_played(report(rig))
     rig.tick(60, 60)
     await settle()
     rig.tick(240, 240)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig, completed=True)))
+    await rig.provider.on_media_item_played(report(rig, completed=True))
     assert rig.provider._push.await_count == 1
     assert rig.provider._backlog.append.await_count == 1
 
@@ -228,7 +225,7 @@ async def test_failed_song_uses_durable_backlog_once(rig: SimpleNamespace) -> No
 async def test_repeat_one_gets_a_fresh_ref_and_minute(rig: SimpleNamespace) -> None:
     """A real repeat of the same URI can log once again, not immediately."""
     rig.tick(30, 30)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig)))
+    await rig.provider.on_media_item_played(report(rig))
     rig.tick(60, 60)
     await settle()
     first = rig.provider._current_plays["player"]["client_ref"]
@@ -236,7 +233,7 @@ async def test_repeat_one_gets_a_fresh_ref_and_minute(rig: SimpleNamespace) -> N
     second = rig.provider._current_plays["player"]["client_ref"]
     assert first != second
     rig.tick(91, 30)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig)))
+    await rig.provider.on_media_item_played(report(rig))
     assert rig.provider._push.await_count == 1
     rig.tick(121, 60)
     await settle()
@@ -306,7 +303,7 @@ async def test_radio_pause_does_not_count_toward_minute(rig: SimpleNamespace) ->
 async def test_filtered_radio_does_not_loop_or_log(rig: SimpleNamespace, feed: bool) -> None:
     """Excluded radio players cannot enter recursive qualification tasks."""
     radio(rig, feed=feed)
-    rig.provider._scrobbler_config.mass_playerids = ("another-player",)
+    rig.provider._excluded_player_ids = {"player"}
     rig.tick(60, 60)
     await settle()
     assert rig.provider._push.await_count == 0
@@ -318,8 +315,11 @@ async def test_track_filter_changed_before_minute_is_respected(
 ) -> None:
     """A cached report cannot bypass a filter disabled before qualification."""
     rig.tick(30, 30)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig)))
-    setattr(rig.provider._scrobbler_config, filter_name, ("someone-else",))
+    await rig.provider.on_media_item_played(report(rig))
+    if filter_name == "mass_playerids":
+        rig.provider._excluded_player_ids = {"player"}
+    else:
+        setattr(rig.provider._scrobbler_config, filter_name, ("someone-else",))
     rig.tick(60, 60)
     await settle()
     assert rig.provider._push.await_count == 0
@@ -337,11 +337,11 @@ async def test_overlapping_track_events_claim_before_network_work(rig: SimpleNam
 
     rig.provider._weather_snapshot.side_effect = held_weather
     rig.tick(30, 30)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig)))
+    await rig.provider.on_media_item_played(report(rig))
     rig.tick(60, 60)
     await started.wait()
     rig.tick(61, 61)
-    await rig.provider._on_media_item_played(SimpleNamespace(data=report(rig)))
+    await rig.provider.on_media_item_played(report(rig))
     release.set()
     await settle()
     assert rig.provider._push.await_count == 1
