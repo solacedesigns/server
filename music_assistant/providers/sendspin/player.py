@@ -55,7 +55,7 @@ from aiosendspin.server.roles import (
 )
 from aiosendspin.server.roles.color.state import Color
 from aiosendspin.server.roles.metadata.state import Metadata
-from aiosendspin.server.roles.player.events import StaticDelayChangedEvent
+from aiosendspin.server.roles.player.events import OutputDelayChangedEvent
 from aiosendspin.server.roles.player.types import PlayerRoleProtocol
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
@@ -238,7 +238,7 @@ _PAIRING_ABORT_REASONS = {
 # configured secret is found, or which channel conveys a per-session PIN. Values outside these
 # maps render nothing.
 _SECRET_HINT_LABELS = {
-    PairMethod.STATIC_PIN: {
+    PairMethod.STATIC_PAIRING_CODE: {
         "device": "static_pin_location_device",
         "leaflet": "static_pin_location_leaflet",
         "operator": "static_pin_location_operator",
@@ -248,7 +248,7 @@ _SECRET_HINT_LABELS = {
         "leaflet": "pairing_psk_location_leaflet",
         "operator": "pairing_psk_location_operator",
     },
-    PairMethod.DYNAMIC_PIN: {
+    PairMethod.DYNAMIC_PAIRING_CODE: {
         "display": "dynamic_pin_channel_display",
         "speaker": "dynamic_pin_channel_speaker",
     },
@@ -957,13 +957,13 @@ class SendspinBasePlayer(Player):
         usable_pin_methods = {
             descriptor.method
             for descriptor in pair_methods
-            if descriptor.method in (PairMethod.DYNAMIC_PIN, PairMethod.STATIC_PIN)
+            if descriptor.method in (PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE)
         }
         options: list[str] = []
         if usable_pin_methods:
             # Static PIN is only a distinct, meaningful choice when both PIN methods are usable;
             # opposite it the other option names the dynamic PIN rather than PINs in general.
-            both_pin_methods = usable_pin_methods >= {PairMethod.DYNAMIC_PIN, PairMethod.STATIC_PIN}
+            both_pin_methods = usable_pin_methods >= {PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE}
             options.append(PAIR_METHOD_DYNAMIC_PIN if both_pin_methods else PAIR_METHOD_PIN)
             if both_pin_methods:
                 options.append(PAIR_METHOD_STATIC_PIN)
@@ -993,11 +993,11 @@ class SendspinBasePlayer(Player):
         info = self.api.info_or_none
         pairing_config = provider.pairing_config_snapshot(self.player_id)
         offers_dynamic_pin = any(
-            descriptor.method is PairMethod.DYNAMIC_PIN
+            descriptor.method is PairMethod.DYNAMIC_PAIRING_CODE
             for descriptor in effective_pair_methods(info, pairing_config)
         )
         # presence proven by a dynamic-PIN pairing itself needs no re-verification
-        if not offers_dynamic_pin or PairMethod.DYNAMIC_PIN in record.pair_methods:
+        if not offers_dynamic_pin or PairMethod.DYNAMIC_PAIRING_CODE in record.pair_methods:
             raise AbortFlow("already_paired")
         await self._run_pin_pairing_flow(session, provider, static=False, verify=True)
 
@@ -1134,7 +1134,7 @@ class SendspinBasePlayer(Player):
         if descriptor is None:
             return []
         hints = (
-            descriptor.out_channels if method is PairMethod.DYNAMIC_PIN else descriptor.locations
+            descriptor.out_channels if method is PairMethod.DYNAMIC_PAIRING_CODE else descriptor.locations
         )
         labels = _SECRET_HINT_LABELS[method]
         return [
@@ -1213,13 +1213,26 @@ class SendspinPlayer(SendspinBasePlayer):
             PlayerFeature.SET_MEMBERS,
             PlayerFeature.MULTI_DEVICE_DSP,
         }
-        # Keep volume/mute features of the first registration as a workaround for Cast.
-        if hello_payload.player_support:
-            _supported_commands = hello_payload.player_support.supported_commands
-            if PlayerCommand.VOLUME in _supported_commands:
-                self._attr_supported_features.add(PlayerFeature.VOLUME_SET)
-            if PlayerCommand.MUTE in _supported_commands:
-                self._attr_supported_features.add(PlayerFeature.VOLUME_MUTE)
+        support = hello_payload.player_support
+        hello_commands = support.supported_commands if support is not None else None
+        self._uses_state_volume_controls = support is not None and hello_commands is None
+        if self._uses_state_volume_controls and (role := self._player_role) is not None:
+            self._set_volume_control_features(role.state_supported_commands)
+            self._attr_volume_level = role.get_player_volume()
+            self._attr_volume_muted = role.get_player_muted()
+        elif hello_commands is not None:
+            self._set_volume_control_features(hello_commands)
+
+    def _set_volume_control_features(self, commands: list[PlayerCommand]) -> None:
+        """Expose the volume and mute commands supported by the client."""
+        for command, feature in (
+            (PlayerCommand.VOLUME, PlayerFeature.VOLUME_SET),
+            (PlayerCommand.MUTE, PlayerFeature.VOLUME_MUTE),
+        ):
+            if command in commands:
+                self._attr_supported_features.add(feature)
+            else:
+                self._attr_supported_features.discard(feature)
 
     @property
     def supported_sample_rates(self) -> list[tuple[int, int]] | None:
@@ -1235,6 +1248,8 @@ class SendspinPlayer(SendspinBasePlayer):
 
     def preserve_control_features_from(self, other: SendspinPlayer) -> None:
         """Keep the first registration's volume/mute features as a workaround for Cast."""
+        if self._uses_state_volume_controls:
+            return
         for feature in (PlayerFeature.VOLUME_SET, PlayerFeature.VOLUME_MUTE):
             if feature in other.supported_features:
                 self._attr_supported_features.add(feature)
@@ -1308,11 +1323,13 @@ class SendspinPlayer(SendspinBasePlayer):
         """Event callback registered to the sendspin client."""
         match event:
             case VolumeChangedEvent(volume=volume, muted=muted):
+                if self._uses_state_volume_controls and (role := self._player_role) is not None:
+                    self._set_volume_control_features(role.state_supported_commands)
                 self._attr_volume_level = volume
                 self._attr_volume_muted = muted
                 self.update_state()
-            case StaticDelayChangedEvent(static_delay_ms=delay_ms):
-                self.logger.debug("Static delay changed to %d ms", delay_ms)
+            case OutputDelayChangedEvent(output_delay_ms=delay_ms):
+                self.logger.debug("Output delay changed to %d ms", delay_ms)
                 current = self.config.get_value(
                     CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms
                 )
@@ -1928,7 +1945,7 @@ class SendspinPlayer(SendspinBasePlayer):
             "int",
             self.config.get_value(CONF_SENDSPIN_STATIC_DELAY, self.static_delay_default_ms),
         )
-        player_role.set_static_delay(config_value)
+        player_role.set_output_delay(config_value)
 
     async def _send_album_artwork(self, current_media: PlayerMedia) -> str | None:
         """

@@ -22,6 +22,7 @@ from aiosendspin.models.types import (
     AudioCodec,
     ManagementResult,
     PairAbortReason,
+    PairingCodeFormat,
     PairMethod,
     PlayerCommand,
     role_family,
@@ -467,9 +468,6 @@ class SendspinProvider(PlayerProvider):
             pairing_store=pairing_store,
             allow_unencrypted=allow_legacy_clients,
             allow_noncompliant_clients=allow_legacy_clients,
-            min_pin_length=cast(
-                "int", self.config.get_value(CONF_MIN_PIN_LENGTH, DEFAULT_MIN_PIN_LENGTH)
-            ),
         )
         # Pitch (YINFFT) is the heaviest visualizer DSP and result quality is
         # still very mixed, needs more testing. Disable it globally for now to
@@ -794,16 +792,9 @@ class SendspinProvider(PlayerProvider):
             raise SecurityActionError("pairing_error_not_connected")
         offered = effective_pair_methods(info, self.pairing_config_snapshot(client_id))
         method = self._pick_pin_method(offered, verify=verify, static=static)
-        pin_length = (
-            # From the hello advertisement, not the live config: that is what the server's own
-            # negotiation reads, so the predicted length matches the PIN the device derives.
-            negotiated_pin_length(
-                pair_method_descriptor(info.supported_pair_methods or (), PairMethod.DYNAMIC_PIN),
-                self.server_api.min_pin_length,
-            )
-            if method is PairMethod.DYNAMIC_PIN
-            else None
-        )
+        # The current protocol advertises pairing-code formats, not a minimum length.
+        # Keep the form's established eight-digit default; the device validates the code.
+        pin_length = None
         session = PinPairingSession(
             client_id=client_id,
             method=method,
@@ -863,7 +854,12 @@ class SendspinProvider(PlayerProvider):
         try:
             await self.server_api.initiate_pairing(
                 client_id,
-                PairingAttempt(PairMethod.PAIRING_PSK, pairing_psk=token.pairing_psk, owner=owner),
+                PairingAttempt(
+                    PairMethod.PAIRING_PSK,
+                    pairing_psk=token.pairing_psk,
+                    client_id=token.client_id,
+                    owner=owner,
+                ),
             )
         except PairingAbortError:
             # Token pairing is single-shot; unpark the connection before surfacing the failure.
@@ -1276,11 +1272,11 @@ class SendspinProvider(PlayerProvider):
         """
         wanted: tuple[PairMethod, ...]
         if verify:
-            wanted = (PairMethod.DYNAMIC_PIN,)
+            wanted = (PairMethod.DYNAMIC_PAIRING_CODE,)
         elif static:
-            wanted = (PairMethod.STATIC_PIN,)
+            wanted = (PairMethod.STATIC_PAIRING_CODE,)
         else:
-            wanted = (PairMethod.DYNAMIC_PIN, PairMethod.STATIC_PIN)
+            wanted = (PairMethod.DYNAMIC_PAIRING_CODE, PairMethod.STATIC_PAIRING_CODE)
         offered_methods = {descriptor.method for descriptor in offered}
         for method in wanted:
             if method in offered_methods:
@@ -1338,7 +1334,7 @@ class SendspinProvider(PlayerProvider):
             session.pin_request_event.set()
             return session.pin_future
 
-        def on_pair_pending() -> None:
+        def on_pair_pending(_client_id: str | None = None) -> None:
             session.gesture_event.set()
 
         try:
@@ -1346,12 +1342,11 @@ class SendspinProvider(PlayerProvider):
                 session.client_id,
                 PairingAttempt(
                     session.method,
-                    pin_provider=pin_provider,
-                    verify=session.verify,
+                    pairing_code_provider=pin_provider,
+                    pairing_format=PairingCodeFormat.DIGITS
+                    if session.method is PairMethod.DYNAMIC_PAIRING_CODE
+                    else None,
                     on_pair_pending=on_pair_pending,
-                    languages=self._spoken_pin_languages()
-                    if session.method is PairMethod.DYNAMIC_PIN
-                    else (),
                 ),
             )
         except PairingTimeoutError as err:

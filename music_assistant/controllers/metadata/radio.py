@@ -14,6 +14,8 @@ from io import BytesIO
 from time import time
 from typing import TYPE_CHECKING, Any, cast
 
+import aiohttp
+
 from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
 from music_assistant_models.errors import (
     InvalidDataError,
@@ -322,7 +324,7 @@ class RadioArtworkMixin:
         # album_name influences which release group's artwork is chosen, so it must be
         # part of the cache key, else two albums for the same track would alias.
         album_key = create_safe_string(album_name) if album_name else ""
-        cache_key = f"{artist_name.lower()}|{track_name.lower()}|{album_key}"
+        cache_key = f"itunes-first|{artist_name.lower()}|{track_name.lower()}|{album_key}"
         cached_result = await self.mass.cache.get(
             key=cache_key,
             category=CACHE_CATEGORY_RADIO_ARTWORK,
@@ -342,7 +344,29 @@ class RadioArtworkMixin:
             )
             return fallback_image_url, None, None
 
+        # A station-provided image always wins. When it has no image, prefer
+        # Apple's exact song artwork before MusicBrainz release-group providers;
+        # broad metadata sources can otherwise select an album or compilation
+        # cover for a radio play.
         image_url = None
+        if not fallback_image_url:
+            image_url = await self._get_itunes_artwork_by_name(
+                artist_name, track_name, album_name
+            )
+            if image_url:
+                await self.mass.cache.set(
+                    key=cache_key,
+                    data=image_url,
+                    expiration=CACHE_EXPIRATION_RADIO_ARTWORK,
+                    category=CACHE_CATEGORY_RADIO_ARTWORK,
+                )
+                self.logger.debug(
+                    "Radio artwork found for '%s - %s': iTunes song lookup",
+                    artist_name,
+                    track_name,
+                )
+                return image_url, None, None
+
         corrected_artist = None
         corrected_track = None
         try:
@@ -391,6 +415,44 @@ class RadioArtworkMixin:
 
         return image_url or fallback_image_url, corrected_artist, corrected_track
 
+    async def _get_itunes_artwork_by_name(
+        self, artist_name: str, track_name: str, album_name: str | None = None
+    ) -> str | None:
+        """Return exact artist/track artwork from Apple's public iTunes catalog."""
+        clean_track, _ = parse_title_and_version(track_name, strip_for_search=True)
+        try:
+            async with self.mass.http_session.get(
+                "https://itunes.apple.com/search",
+                params={"term": f"{artist_name} {clean_track}", "entity": "song", "limit": 10},
+            ) as response:
+                response.raise_for_status()
+                results = (await response.json(content_type=None)).get("results", [])
+        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+            self.logger.debug("iTunes radio artwork lookup failed: %s", err)
+            return None
+
+        artist_key = create_safe_string(artist_name)
+        track_key = create_safe_string(clean_track)
+        matches = [
+            item
+            for item in results
+            if create_safe_string(item.get("artistName", "")) == artist_key
+            and create_safe_string(
+                parse_title_and_version(item.get("trackName", ""), strip_for_search=True)[0]
+            )
+            == track_key
+            and item.get("artworkUrl100")
+        ]
+        if album_name and len(matches) > 1:
+            album_key = create_safe_string(album_name)
+            matches.sort(
+                key=lambda item: create_safe_string(item.get("collectionName", ""))
+                != album_key
+            )
+        if not matches:
+            return None
+        return str(matches[0]["artworkUrl100"]).replace("100x100bb", "600x600bb")
+
     async def update_radio_stream_artwork(self, streamdetails: StreamDetails) -> None:
         """
         Fetch and update radio stream artwork.
@@ -417,31 +479,24 @@ class RadioArtworkMixin:
                 fallback_image_url=fallback_url,
                 album_name=album,
             )
-            feed_is_low_resolution = await self._is_low_resolution_artwork(fallback_url)
-            lookup_found = bool(image_url and image_url != fallback_url)
-            lookup_is_low_resolution = (
-                await self._is_low_resolution_artwork(image_url) if lookup_found else False
+            feed_is_low_resolution = bool(
+                fallback_url and await self._is_low_resolution_artwork(fallback_url)
             )
-            # Use corrected artist/track if metadata was swapped
+            itunes_image_url = None
+            if feed_is_low_resolution:
+                itunes_image_url = await self._get_itunes_artwork_by_name(
+                    original_artist, original_title, album
+                )
+            # Use corrected artist/track for logging if metadata was swapped
             final_artist = corrected_artist or original_artist
             final_title = corrected_track or original_title
-            # A provider only fills stream_metadata.image_url from a station's
-            # own now-playing feed, which names the exact release being played.
-            # The lookup above matches on artist and track name alone, so it can
-            # land on a different edition or a compilation -- a plausible cover
-            # for the right song, but not the one on air. Prefer what the feed
-            # said and let the lookup fill the gap when it said nothing. A small
-            # station thumbnail is the exception: it is often only a 300px channel
-            # logo or compressed now-playing image, while the catalog lookup has the
-            # full cover art. If the lookup also misses, proxy the feed image at the
-            # same 512px target used for regular queue artwork.
-            final_image_url = image_url if lookup_found and feed_is_low_resolution else fallback_url
-            final_image_url = final_image_url or image_url
-            if final_image_url and (
-                (not lookup_found and feed_is_low_resolution)
-                or (lookup_found and lookup_is_low_resolution)
-            ):
-                final_image_url = self._upconvert_radio_artwork(final_image_url)
+            # Prefer station art at normal resolution. If it is small, use an
+            # exact iTunes song match when available; otherwise retain and
+            # upconvert the station image. Without station art, image_url already
+            # prefers the exact iTunes song lookup before broader providers.
+            final_image_url = itunes_image_url or fallback_url or image_url
+            if feed_is_low_resolution and not itunes_image_url and fallback_url:
+                final_image_url = self._upconvert_radio_artwork(fallback_url)
             if (
                 final_image_url != fallback_url
                 or final_artist != original_artist

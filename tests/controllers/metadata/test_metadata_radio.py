@@ -195,19 +195,21 @@ class TestUpdateRadioStreamArtwork:
         await self._controller(self.LOOKUP_ART).update_radio_stream_artwork(streamdetails)
         assert streamdetails.stream_metadata.image_url == self.FEED_ART
 
-    async def test_low_resolution_feed_artwork_prefers_the_catalog_cover(self) -> None:
-        """A small station thumbnail is replaced by a better catalog cover."""
+    async def test_low_resolution_feed_artwork_uses_matching_itunes_art(self) -> None:
+        """A matching iTunes cover replaces a low-resolution station image."""
         streamdetails = self._streamdetails(self.FEED_ART)
         ctrl = self._controller(self.LOOKUP_ART)
-        ctrl._is_low_resolution_artwork = AsyncMock(side_effect=[True, False])
+        ctrl._is_low_resolution_artwork = AsyncMock(return_value=True)
+        ctrl._get_itunes_artwork_by_name = AsyncMock(return_value="https://itunes.example/cover.jpg")
         await ctrl.update_radio_stream_artwork(streamdetails)
-        assert streamdetails.stream_metadata.image_url == self.LOOKUP_ART
+        assert streamdetails.stream_metadata.image_url == "https://itunes.example/cover.jpg"
 
     async def test_low_resolution_feed_artwork_is_upconverted_without_a_lookup(self) -> None:
         """A small feed image still gets a consistent 512px proxy when no cover is found."""
         streamdetails = self._streamdetails(self.FEED_ART)
         ctrl = self._controller(None)
         ctrl._is_low_resolution_artwork = AsyncMock(return_value=True)
+        ctrl._get_itunes_artwork_by_name = AsyncMock(return_value=None)
         ctrl.get_image_url = MagicMock(return_value="https://ma.example/imageproxy/upscaled")
         await ctrl.update_radio_stream_artwork(streamdetails)
         assert streamdetails.stream_metadata.image_url == "https://ma.example/imageproxy/upscaled"
