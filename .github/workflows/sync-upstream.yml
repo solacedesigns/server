@@ -1,0 +1,23 @@
+name: Sync Upstream Dev
+
+on:
+  schedule:
+    - cron: '0 6 * * *' # Runs daily at midnight CST
+  workflow_dispatch:     # Allows manual trigger from the Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync dev with upstream
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.repos.mergeUpstream({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              branch: 'dev'
+            });
