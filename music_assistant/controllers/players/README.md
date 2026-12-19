@@ -131,6 +131,13 @@ The remembered MA source is cleared five seconds after the player went idle.
 Returning to playing or paused, or selecting a source, before that timeout cancels the reset,
 preserving the selected queue through transient device stops during playback transitions.
 
+A player holds a queue as its source by the id of the queue: its own queue when nothing else is
+its source, the queue it selected, or the queue of its group. The entry of its own queue in its
+source list has the id of the player, as that is how a client names the queue, and so has the
+media of a live source, which is keyed on the player it plays on. The source a player remembers
+after such media is its queue, so the queue is its source again as soon as the live source ends.
+`get_source_list_entry` finds the entry of a source by either id.
+
 ### PlayerState (API model)
 
 The `PlayerState` is a dataclass representing the final state of the player, and `player.state` is
@@ -457,9 +464,9 @@ player (`enabled`), the values of the entries it declares, the audio settings of
 the controller stores about its device (MAC addresses, identifiers, the protocol it rides on) and
 its setup data.
 DSP settings stay per player under `player_dsp/{player_id}`. Queue settings are kept under
-`player_queues/{queue_id}`, the id of the player's queue, which is the player id unless the queue
-has an id of its own (see the queue controller's README). A player id that is not minted can also
-be the id of one of its protocols; both records then have that id.
+`player_queues/{queue_id}`, the id of the player's queue (see the queue controller's README). A
+player id that is not minted can also be the id of one of its protocols; both records then have
+that id.
 
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.
