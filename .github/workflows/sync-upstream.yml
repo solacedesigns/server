@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: sync-upstream-dev
@@ -32,3 +33,14 @@ jobs:
           git fetch https://github.com/music-assistant/server.git dev
           git merge --no-edit FETCH_HEAD
           git push origin HEAD:refs/heads/dev
+
+      - name: Disable newly inherited workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          workflow_ids=$(gh workflow list --repo "$GITHUB_REPOSITORY" --all --limit 1000 \
+            --json id,state,path \
+            --jq '.[] | select(.state == "active" and .path != ".github/workflows/sync-upstream.yml") | .id')
+          for workflow_id in $workflow_ids; do
+            gh workflow disable "$workflow_id" --repo "$GITHUB_REPOSITORY"
+          done
