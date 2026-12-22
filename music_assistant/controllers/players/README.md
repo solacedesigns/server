@@ -470,6 +470,18 @@ DSP settings stay per player under `player_dsp/{player_id}`. Queue settings are 
 player id that is not minted can also be the id of one of its protocols; both records then have
 that id.
 
+A saved DSP setting that a playing stream has to restart for restarts it once (see
+[Locking](#locking)). A save that comes while such a restart settles, within 3 seconds of it or
+while the restarted player does not report playing yet (at most 30 seconds), restarts nothing at
+once. One follow-up checks once that time is over, and restarts again only when the restarted
+stream read the DSP setting before that save. So a run of saves during a restart costs at most
+one more restart. A player whose queue a stop or pause command halted after the restart is not
+taken for one that still starts: a save then waits for nothing, and the next play reads it. The
+restart itself leaves alone a queue that a stop or pause command halted before it, also while
+the player still reports playing. For a player without a queue it does so for a stop command
+only: a pause before it is still undone, and so is a stop made while a save waits for its
+follow-up, if the player still reports playing when the follow-up comes.
+
 The edge lives on the protocol record and nowhere else: a player finds its protocols through the
 records that name it.
 
@@ -864,6 +876,11 @@ reports what its source plays to it. The controller starts and ends a session as
 releases the source, and passes the transport commands for it to the provider that owns it; the
 queue keeps its items and goes inactive meanwhile.
 
+When an announcement replaces a live source, the player stops its output but keeps the selection.
+A provider that can pause upstream and resume on selection can implement `pause_for_announcement`.
+After the clip, if the selection is still current, `resume_after_announcement` can handle the
+resume or leave it to the controller to reselect the source. A native clip skips these steps.
+
 #### A Fake Pause
 
 A source that pauses upstream ends its stream: its provider has the player silenced
@@ -1037,8 +1054,9 @@ A command holds the lock of the player it works on, and of no player it only pas
   then the player's own, and holds both from the release of the group to the command on the
   player. A power off, the idle power off, an announcement that does not play in place, a source
   selection, a member change on a player under a static group, a play media that takes the player
-  out of its group, the queue play actions and the resume that applies a changed DSP setting use
-  it, and so does the queue controller where it stops, resumes or moves on a queue by itself.
+  out of its group, the queue play actions and the restart that applies a changed DSP setting
+  (the resume of the player's queue, or the stop and play of a player without one) use it, and so
+  does the queue controller where it stops, resumes or moves on a queue by itself.
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
@@ -1094,6 +1112,9 @@ Group changes nobody issued as a command:
   free (`get_player_lock_if_free`), then the leader's, then each member's only when it is free. It
   holds them while it adds the members. A busy group is left as it is and a busy member is left
   out; the leader's next report tries again.
+- A provider whose player lost the stream of the session it leads calls
+  `handle_session_leader_loss` under that player's `get_group_and_player_lock`. The group
+  player's `on_session_leader_lost` runs inside it.
 - A change that comes from a device itself (speakers grouped in the vendor's app) holds no lock of
   ours. A command notices the new owner at its next check; a wait for that owner's lock ends in a
   busy error at the timeout, never in running without the lock.
