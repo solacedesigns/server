@@ -90,7 +90,7 @@ from music_assistant.controllers.tasks.context import (
     update_current_task_progress_text,
 )
 from music_assistant.helpers import lyrics
-from music_assistant.helpers.compare import compare_strings, compare_track_title
+from music_assistant.helpers.compare import compare_strings, compare_track, compare_track_title
 from music_assistant.helpers.cue_sheet import CueSheet
 from music_assistant.helpers.json import SerializableType, json_loads
 from music_assistant.helpers.nfo import parse_artist_nfo, parse_nfo_root
@@ -1500,7 +1500,11 @@ class LocalFileSystemProvider(MusicProvider):
             if media_type == MediaType.SOUND_EFFECT:
                 return await self._get_stream_details_for_sound_effect(item_id)
             return await self._get_stream_details_for_track(item_id)
-        except FileNotFoundError:
+        except FileNotFoundError as err:
+            # the empty folder of a share or drive that is gone; asking also mounts a share again
+            if not await self._storage_reachable():
+                msg = f"Storage of {self.base_path} is not available"
+                raise ProviderUnavailableError(msg) from err
             self.logger.warning(
                 "File not found for media item %s",
                 item_id,
@@ -3189,6 +3193,17 @@ class LocalFileSystemProvider(MusicProvider):
             prior = await self.mass.music.tracks.get_library_item_by_prov_id(
                 track.item_id, self.instance_id
             )
+            if prior is not None:
+                # the overwrite replaces all mappings of this source, so carry along the other
+                # files of the track (a copy of its album in another folder) while this file
+                # still names that track
+                others = {
+                    x
+                    for x in prior.provider_mappings
+                    if x.provider_instance == self.instance_id and x.item_id != track.item_id
+                }
+                if others and compare_track(replace(prior, provider_mappings=others), track):
+                    track.provider_mappings.update(others)
             await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
             if prior is not None:
                 await self._drop_stale_album_links(track, prior)
@@ -5362,6 +5377,10 @@ class LocalFileSystemProvider(MusicProvider):
                         with os.fdopen(temp_fd, "w", encoding="utf-8") as _file:
                             if old_fd >= 0:
                                 _copy_file_security(old_fd, _file.fileno())
+                                # an SMB server refuses to rename over a file that is still open,
+                                # and the Linux CIFS client then deletes the old playlist
+                                probe_fd, old_fd = old_fd, -1
+                                os.close(probe_fd)
                             _file.write(data)
                         os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     except BaseException:
