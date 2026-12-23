@@ -617,6 +617,9 @@ class WebsocketClientHandler:
                 if player_id != event.object_id:
                     event = replace(event, object_id=player_id)
             object_id = event.object_id
+            if event.event == EventType.ROOM_CORRECTION_SESSION_UPDATED:
+                # a room correction session is an object of its own, filtered by its player
+                object_id = event.data.player_id
             # Latch the bound player's private status on every event, before applying the
             # filter: the user may be unrestricted now and restricted later, and the flag
             # must already be set so the owner still receives the player's removal event.
@@ -630,11 +633,16 @@ class WebsocketClientHandler:
                     EventType.PLAYER_ADDED,
                     EventType.PLAYER_REMOVED,
                     EventType.PLAYER_UPDATED,
+                    EventType.PLAYER_DSP_CONFIG_UPDATED,
+                    EventType.PLAYER_DSP_APPLIED,
                     EventType.PLAYER_SLEEP_TIMER_UPDATED,
                     EventType.QUEUE_ADDED,
                     EventType.QUEUE_ITEMS_UPDATED,
                     EventType.QUEUE_TIME_UPDATED,
                     EventType.QUEUE_UPDATED,
+                    EventType.ROOM_CORRECTION_SETTING_UPDATED,
+                    EventType.ROOM_CORRECTION_PROFILES_UPDATED,
+                    EventType.ROOM_CORRECTION_SESSION_UPDATED,
                 )
                 and object_id
                 and object_id not in player_filter
