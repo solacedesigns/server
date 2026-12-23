@@ -71,7 +71,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 135
+API_SCHEMA_VERSION: Final[int] = 136
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -490,6 +490,16 @@ class PlaybackMethod(StrEnum):
     CONTINUOUS = "continuous"
 
 
+class IcyMetadata(StrEnum):
+    """What track info goes out inside an endless stream, the value of the ICY metadata setting."""
+
+    DISABLED = "disabled"
+    # the title and artist
+    BASIC = "basic"
+    # the title and artist, and the url of the cover art
+    FULL = "full"
+
+
 # some reusable player config entries
 
 CONF_ENTRY_AUTO_PLAY = ConfigEntry(
@@ -729,37 +739,16 @@ CONF_ENTRY_SAMPLE_RATES = ConfigEntry(
 CONF_ENTRY_ENABLE_ICY_METADATA = ConfigEntry(
     key=CONF_ENABLE_ICY_METADATA,
     type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption("disabled"),
-        ConfigValueOption("basic"),
-        ConfigValueOption("full"),
-    ],
-    depends_on=CONF_PLAYBACK_METHOD,
-    depends_on_value=PlaybackMethod.CONTINUOUS,
-    default_value="disabled",
+    options=[ConfigValueOption(option.value) for option in IcyMetadata],
+    default_value=IcyMetadata.DISABLED.value,
     category="protocol_generic",
     advanced=True,
     requires_reload=True,
 )
 
+# only used by community providers, a provider in the server sets default_icy_metadata to None
 CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN = ConfigEntry.from_dict(
     {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "hidden": True}
-)
-
-CONF_ENTRY_ICY_METADATA_HIDDEN_DISABLED = ConfigEntry.from_dict(
-    {
-        **CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(),
-        "default_value": "disabled",
-        "value": "disabled",
-        "hidden": True,
-    }
-)
-
-CONF_ENTRY_ICY_METADATA_DEFAULT_FULL = ConfigEntry.from_dict(
-    {
-        **CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(),
-        "default_value": "full",
-    }
 )
 
 CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES = ConfigEntry(
