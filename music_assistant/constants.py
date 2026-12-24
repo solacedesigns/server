@@ -17,6 +17,7 @@ from music_assistant_models.config_entries import (
 )
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
+    ChannelLayout,
     ConfigEntryType,
     ContentType,
     CrossfadeMode,
@@ -71,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 136
+API_SCHEMA_VERSION: Final[int] = 137
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -181,6 +182,17 @@ CACHE_ATTR_LIBSOXR_PRESENT: Final[str] = "libsoxr_present"
 # subdirectory under the storage path holding user-uploaded custom media item images
 CUSTOM_IMAGES_DIRNAME: Final[str] = "custom_images"
 CONF_OUTPUT_CHANNELS: Final[str] = "output_channels"
+# The layouts a stream of more than two channels plays in, by channel count. They are the
+# output channel choices next to stereo, and FFmpeg names the layouts by the same values.
+MULTI_CHANNEL_LAYOUTS: Final[dict[int, str]] = {
+    6: ChannelLayout.LAYOUT_5_1.value,
+    8: ChannelLayout.LAYOUT_7_1.value,
+}
+# How a stereo or mono source plays in a 5.1 or 7.1 stream.
+CONF_STEREO_SOURCES: Final[str] = "stereo_sources"
+STEREO_SOURCES_FRONT_SPEAKERS: Final[str] = "front_speakers"
+STEREO_SOURCES_ALL_SPEAKERS: Final[str] = "all_speakers"
+STEREO_SOURCES_UPMIX: Final[str] = "upmix"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
@@ -585,6 +597,22 @@ CONF_ENTRY_OUTPUT_CHANNELS = ConfigEntry(
     default_value="stereo",
     category="protocol_generic",
     advanced=True,
+    requires_reload=True,
+)
+
+CONF_ENTRY_STEREO_SOURCES = ConfigEntry(
+    key=CONF_STEREO_SOURCES,
+    type=ConfigEntryType.STRING,
+    options=[
+        ConfigValueOption(STEREO_SOURCES_FRONT_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_ALL_SPEAKERS),
+        ConfigValueOption(STEREO_SOURCES_UPMIX),
+    ],
+    default_value=STEREO_SOURCES_FRONT_SPEAKERS,
+    category="protocol_generic",
+    # one value only can be named: left, right and mono enable it too, where it does nothing
+    depends_on=CONF_OUTPUT_CHANNELS,
+    depends_on_value_not="stereo",
     requires_reload=True,
 )
 
@@ -1167,5 +1195,8 @@ EXTERNAL_SOURCES: Final[set[str]] = {
     # external, used by hass_players
     "external",
 }
+
+# object_id of the PROVIDER_EVENT that sends the blind block of a room correction session
+ROOM_CORRECTION_BLIND_EVENT_ID: Final[str] = "room_correction/blind"
 
 COLLECTION_ITEM_ID_SEPARATOR = "___"

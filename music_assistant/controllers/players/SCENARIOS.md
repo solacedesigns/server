@@ -52,6 +52,7 @@ every scenario test once and that every test it names exists.
 - [A group that switches its members on](#a-group-that-switches-its-members-on) (GROUP)
 - [Announcements to a group](#announcements-to-a-group) (GROUP)
 - [Multi-channel players in a group](#multi-channel-players-in-a-group) (GROUP)
+- [A 5.1 or 7.1 stream and the members of its player](#a-51-or-71-stream-and-the-members-of-its-player) (GROUP)
 - [Where playback goes](#where-playback-goes) (OUTPUT)
 - [Volume](#volume) (VOLUME)
 - [A pause, a stop and the end of a queue](#a-pause-a-stop-and-the-end-of-a-queue) (PAUSE)
@@ -1659,8 +1660,11 @@ speaker is told to stop or to play. A client sees Office playing its queue with 
 Kitchen idle with an empty queue; no update shows the music stopped. This works for music that
 plays as one stream and for a radio station. A sleep timer set on Kitchen to the end of the track
 is cleared, and one that runs for a while stays on Kitchen. Kitchen steps out the same way when
-its provider takes it out of the group, as for a speaker that fails while it leads. Otherwise
-(GROUP-88) Kitchen stops first, and Office plays the queue again from the place it stopped.
+its provider takes it out of the group, as for a speaker that fails while it leads. An Office
+whose output channels are set to 5.1 or 7.1 plays the stream as it is too, as the stream of a
+group is stereo; when Office is the only speaker left, it plays that stereo stream on until its
+next start. Otherwise (GROUP-88) Kitchen stops first, and Office plays the queue again from the
+place it stopped.
 
 - End-to-end: **possible with** a third player of one kind. The bridge case also needs a player
   with Sendspin next to its own protocol and a Sendspin bridge on an AirPlay receiver of the lab.
@@ -1675,6 +1679,7 @@ its provider takes it out of the group, as for a speaker that fails while it lea
   - `test_grouping.py::test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader`
   - `test_grouping.py::test_a_member_on_a_sendspin_bridge_is_led_on_by_the_new_leader`
   - `test_grouping.py::test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session`
+  - `test_grouping.py::test_a_member_set_to_5_1_or_7_1_takes_the_playing_session_over`
 
 ### GROUP-88 · A leader steps out of its session only when the member can lead it on as it is
 
@@ -1720,6 +1725,22 @@ refuses to take Den over, the command fails, and Office plays the queue on with 
   - `test_grouping.py::test_a_queue_changing_hands_follows_the_track_that_ended_meanwhile`
   - `test_grouping.py::test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue`
   - `test_grouping.py::test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_on`
+
+### GROUP-92 · A leader that is switched off goes off as soon as it stopped
+
+Kitchen leads Office, plays, and has a power control. The user switches Kitchen off. When Kitchen
+plays its queue, it hands the group to Office (GROUP-8) and is switched off as soon as Office plays
+on, whether the music plays on in its session or starts again. When Kitchen plays its TV input,
+which is no queue to hand over, it lets Office go, stops and is switched off at once. A Kitchen
+that still shows that it plays after that is told to stop once more, and is switched off once it
+reports back, or after five seconds.
+
+- End-to-end: **yes**. Switch off the playing leader of a group of two Squeezelite players: it
+  goes off as soon as the other player plays on, not five seconds later.
+- Proven by:
+  - `test_grouping.py::test_a_playing_leader_that_is_powered_off_hands_its_group_over_without_a_wait`
+  - `test_grouping.py::test_a_leader_that_plays_an_input_lets_its_group_go_and_is_powered_off_without_a_wait`
+  - `test_grouping.py::test_a_leader_that_shows_its_stop_late_is_stopped_again_and_waited_for_at_a_power_off`
 
 ### GROUP-84 · A leader taken out in the member list hands its stopped queue to a member
 
@@ -2050,6 +2071,20 @@ as a WiiM does, still plays Downstairs, so Office is taken back.
   - `test_grouping.py::test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input_of_its_own`
   - `test_grouping.py::test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_passive_source`
 
+### GROUP-90 · A sync group that plays nothing plays the input the user selects
+
+Downstairs, a sync group of the soundbars Kitchen and Office, has not played yet or was stopped.
+Its source menu offers the inputs of Kitchen, which would lead it. The user selects the TV input:
+Office joins Kitchen, and Kitchen switches to its TV. Downstairs stays together while the TV plays,
+and lets its members go when the input stays silent.
+
+While Kitchen is switched off at a plug, the menu offers the inputs of Office instead.
+
+- End-to-end: **possible with** two speakers of one kind that have an input to select.
+- Proven by:
+  - `test_grouping.py::test_an_input_selected_on_an_idle_sync_group_plays_on_its_members`
+  - `test_group_power_on.py::test_an_idle_group_offers_the_inputs_of_the_first_member_that_is_on`
+
 ### GROUP-48 · A sync group is not led by a member that can group with none of the others
 
 Downstairs is a sync group of Garden, Kitchen and Office, in that order, and Garden shares no
@@ -2308,6 +2343,26 @@ three once Den has started up.
 - Proven by:
   - `test_group_power_on.py::test_a_selection_of_a_queue_switches_no_member_on`
   - `test_group_power_on.py::test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_group`
+
+### GROUP-91 · An input that is selected on a group stays that of the member that offered it
+
+Kitchen comes before Office in the idle sync group Downstairs, and is switched off at its plug. So
+the source menu of Downstairs offers the TV input of Office. A user who may use Office and not
+Kitchen selects it: Kitchen's plug is switched on and the command waits. Once Kitchen has started
+up it joins Office, and Office switches to its TV, whether or not Kitchen has a TV input too. That
+also holds when the user selects the queue of Downstairs, or the input again, while Kitchen starts
+up. When the user takes Office out of Downstairs meanwhile, the command is refused.
+
+A client can also name an input of Kitchen, which the menu does not offer while Kitchen is off. Once
+Kitchen has started up it leads Downstairs and plays that input, but not for a user who may not use
+Kitchen: the command is refused.
+
+- End-to-end: **possible with** a power control the lab can switch, and two speakers of one kind
+  that have an input to select.
+- Proven by:
+  - `test_group_power_on.py::test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it`
+  - `test_group_power_on.py::test_an_input_is_refused_when_its_member_is_taken_out_meanwhile`
+  - `test_group_power_on.py::test_an_input_that_a_power_on_brings_needs_access_to_its_member`
 
 ### GROUP-57 · A start tells the protocols of a member that its power is back
 
@@ -2684,6 +2739,77 @@ subwoofer, while Den plays the full range as it does on its own.
 - End-to-end: **possible with** three virtual Sendspin speakers combined into Kitchen and a fourth
   as Den in the lab, and the bass checked in the captured audio of each.
 - Proven by: `tests/providers/sendspin/test_multi_channel.py::test_a_set_with_a_subwoofer_splits_the_bass_only_between_its_own_speakers`
+
+## A 5.1 or 7.1 stream and the members of its player
+
+In these scenarios the output channels of Kitchen are set to 5.1, which its protocol lists, and
+Office plays stereo. A stream that Kitchen starts is 5.1 while it plays alone, and stereo while
+it leads another speaker or plays along with one. A stream that plays keeps the layout it
+started with. DSP is off on every speaker: a speaker with DSP that can not apply it to a group
+restarts its playback when its first member joins or its last one leaves, and that start has
+the layout the speakers give by then.
+
+### GROUP-93 · A speaker that plays alone gets its 5.1 or 7.1 stream
+
+Kitchen plays a 5.1 track alone, each channel on its own speaker, and a 7.1 track the same way
+once its output channels are set to 7.1. A stereo track in the same queue plays on its front
+pair.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and 7.1, and the channels
+  checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_player_that_plays_alone_gets_its_layout`
+  - `tests/integration/test_multi_channel_members.py::test_a_stereo_track_plays_on_the_front_pair_of_a_wide_stream`
+
+### GROUP-94 · A speaker that joins or leaves changes the layout of the next start, not of what plays
+
+Kitchen plays a 5.1 track alone when Office joins it. Kitchen gets the one grouping command and
+nothing else: its stream and its playback session stay the ones it had. A track that is started
+on Kitchen now plays as a stereo stream. Office leaves, again with one grouping command, and a
+track started after that plays in 5.1. A seek and a next track by command start the same way:
+in stereo while Office plays along, in 5.1 once it left.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and a second player it groups
+  with, and the channels checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_change_of_members_leaves_the_stream_alone_and_the_next_start_follows_it`
+  - `tests/integration/test_multi_channel_members.py::test_a_seek_and_a_next_by_command_start_in_the_layout_the_members_give`
+
+### GROUP-95 · A continuous stream plays on in its layout after a speaker joined or left
+
+Kitchen plays its queue as one continuous 5.1 stream when Office joins. The stream plays on in
+5.1 into the next track, which fills its front pair, folded to stereo. A Kitchen that leads
+Office plays a stereo stream, and that stays stereo into the next track after Office left.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and a second player it groups
+  with, and the channels checked in the captured audio.
+- Proven by:
+  `tests/integration/test_multi_channel_members.py::test_a_continuous_stream_keeps_its_layout_into_the_next_item`
+
+### GROUP-96 · A next track taken ahead of time starts in the layout the speakers give by then
+
+Kitchen takes its next track ahead of time and plays a 5.1 track when Office joins. The track
+plays to its end in 5.1 and the next one starts as a stereo stream. After Office left a Kitchen
+that played stereo, the next track starts in 5.1. The two tracks play gapless, also in a queue
+that crossfades: the end of the first one and the start of the next one are not mixed. Two
+tracks in one layout crossfade: both in 5.1 while Kitchen plays alone, both in stereo while it
+leads Office.
+
+- End-to-end: **possible with** a player whose protocol lists 5.1 and takes its next track
+  ahead of time, a second player it groups with, and the channels checked in the captured audio.
+- Proven by:
+  - `tests/integration/test_multi_channel_members.py::test_a_next_track_taken_ahead_of_time_starts_in_the_layout_the_members_give`
+  - `tests/integration/test_multi_channel_members.py::test_two_tracks_of_the_same_width_crossfade`
+
+### GROUP-97 · A speaker that plays stereo only is not affected by its members
+
+Office, whose protocol lists stereo only, plays stereo alone, while Den plays along and after
+Den left, also with its output channels set to 5.1. It gets the one grouping command for each
+change and nothing else.
+
+- End-to-end: **yes**
+- Proven by:
+  `tests/integration/test_multi_channel_members.py::test_a_player_that_lists_no_wide_format_plays_stereo_whatever_its_members`
 
 ## Where playback goes
 

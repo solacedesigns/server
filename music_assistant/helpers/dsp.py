@@ -26,13 +26,47 @@ from music_assistant_models.dsp import (
 )
 from music_assistant_models.helpers import get_global_cache_value
 
-from music_assistant.constants import CACHE_ATTR_LIBSOXR_PRESENT, DSP_IR_ID_RE
+from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
+    DSP_IR_ID_RE,
+    MULTI_CHANNEL_LAYOUTS,
+)
 
 if TYPE_CHECKING:
+    from music_assistant_models.enums import ChannelLayout
     from music_assistant_models.media_items.audio_format import AudioFormat
 
 # a true stereo impulse response holds the paths L to L, R to R, R to L and L to R
 TRUE_STEREO_IR_CHANNELS: Final = 4
+# the channels of a 5.1 and of a 7.1 stream that follow the front pair, in their order
+_WIDE_CHANNELS: Final = ("FC", "LFE", "BL", "BR", "SL", "SR")
+
+COOKBOOK_BAND_TYPES: Final = (
+    ParametricEQBandType.PEAK,
+    ParametricEQBandType.LOW_SHELF,
+    ParametricEQBandType.HIGH_SHELF,
+    ParametricEQBandType.NOTCH,
+)
+
+# Virtual bass. The overtones reach up to this many times the cutoff.
+VIRTUAL_BASS_TOP_RATIO: Final = 3.7
+# time the filters hold the overtones back, in periods of the cutoff
+VIRTUAL_BASS_LAG_PERIODS: Final = 1.482
+# gain of the overtones, louder ones sounded worse in a listening test
+VIRTUAL_BASS_GAIN: Final = 1.716
+# peak of the bass at which the overtones play at their plain level
+VIRTUAL_BASS_REFERENCE_PEAK: Final = 0.38
+VIRTUAL_BASS_RELEASE_SECONDS: Final = 0.1
+# The bass is split at half the cutoff, and each half gets overtones of its own: a sum of Chebyshev
+# polynomials turns a sine with a peak of 1 into chosen multiples of its frequency. With each goes
+# how much faster than the bass its overtones get louder, as an exponent, since the ear hears a
+# change of level more strongly in low notes.
+VIRTUAL_BASS_BANDS: Final = (
+    # multiples 3 to 6
+    ("ld(1)*ld(1)*(0.636+ld(1)*(-1.692+ld(1)*(-3.816+ld(1)*(2.032+ld(1)*3.392))))", 0.4),
+    # multiples 2 to 5
+    ("ld(1)*ld(1)*(-0.424+ld(1)*(-1.136+ld(1)*(0.848+ld(1)*1.36)))", 0.2),
+)
 
 # ruff: noqa: PLR0915
 
@@ -58,14 +92,15 @@ class ComplexFilterInput:
 @dataclass(slots=True)
 class ComplexFilter:
     """
-    A DSP filter fragment that pulls in one or more extra audio inputs.
+    A DSP filter fragment that pulls in extra audio inputs or splits the audio into branches.
 
     Represents a chain entry that cannot be expressed as a plain single-input
     filter string, such as an FFmpeg ``afir`` convolution that needs an
     impulse-response input.
 
     :param body: The filter consuming the main input followed by each extra
-        input in order (e.g. "afir=irnorm=1").
+        input in order (e.g. "afir=irnorm=1"). The labels of a body with branches
+        must differ from those of every other body in the chain.
     :param inputs: Extra audio sources for ``body``, in the order it consumes them.
     """
 
@@ -79,6 +114,17 @@ def get_dsp_filter[T: DSPFilter](dsp: DSPConfig, filter_type: type[T]) -> T | No
 
 
 @dataclass(slots=True)
+class VirtualBass:
+    """
+    Overtones of the notes a small speaker cannot play, which play on top of the music.
+
+    :param cutoff: Frequency in Hz, the notes below it get overtones.
+    """
+
+    cutoff: float
+
+
+@dataclass(slots=True)
 class RoomCorrectionStage:
     """
     A room correction that plays ahead of a player's own DSP filters.
@@ -88,6 +134,7 @@ class RoomCorrectionStage:
     :param channels: 1 for every channel, 2 for one per channel, or 4 true stereo paths.
     :param delay: Samples the taps hold the sound back, at their own rate.
     :param gain_db: Gain after the convolution.
+    :param virtual_bass: Virtual bass that plays ahead of the convolution, None for none.
     """
 
     ir_path: str
@@ -95,6 +142,32 @@ class RoomCorrectionStage:
     channels: int
     delay: int = 0
     gain_db: float = 0.0
+    virtual_bass: VirtualBass | None = None
+
+
+@dataclass(slots=True)
+class RoomCorrectionPreview:
+    """
+    The room correction a preview plays in place of a stored profile.
+
+    :param stage: The correction to play, None for the version without correction.
+    :param gain_db: The gain it plays at.
+    :param stereo_only: The corrections it is compared with play on two channel streams only,
+        any other stream then plays without this one too.
+    """
+
+    stage: RoomCorrectionStage | None = None
+    gain_db: float = 0.0
+    stereo_only: bool = False
+
+
+def has_subwoofer(layout: ChannelLayout | None) -> bool:
+    """
+    Return whether a speaker set has a subwoofer.
+
+    :param layout: Channel layout of the set, None for a single speaker or an unknown set.
+    """
+    return layout is not None and layout.value.endswith(".1")
 
 
 def room_correction_params(
@@ -105,17 +178,23 @@ def room_correction_params(
 
     The stage keeps the timing and the length of the stream: the delay of the taps is taken
     out at the start, and as much silence is fed at the end to play out the last sound.
+    A stream the correction can not play on gets no parameters: one of more than two
+    channels, and one that is not stereo for a correction with taps per channel.
 
     :param stage: The room correction to play.
     :param input_format: Input audio format (sample rate/channels).
     """
-    if stage.channels > 1 and input_format.channels != 2:
+    # the taps are made for one or two speakers: afir leaves a wider stream with as many
+    # channels as the taps have
+    if input_format.channels > 2 or (stage.channels > 1 and input_format.channels != 2):
         return []
     true_stereo = stage.channels == TRUE_STEREO_IR_CHANNELS
     rate = stage.sample_rate
     params: list[str | ComplexFilter] = []
     if rate != input_format.sample_rate:
         params.append(f"{get_resampler_filter()}:osr={rate}")
+    if stage.virtual_bass is not None:
+        params += virtual_bass_params(stage.virtual_bass, rate, input_format.channels)
     if stage.delay:
         params.append(f"apad=pad_len={stage.delay}")
     if true_stereo:
@@ -141,6 +220,108 @@ def room_correction_params(
     if rate != input_format.sample_rate:
         params.append(f"{get_resampler_filter()}:osr={input_format.sample_rate}")
     return params
+
+
+def virtual_bass_params(
+    virtual_bass: VirtualBass, sample_rate: int, channels: int
+) -> list[str | ComplexFilter]:
+    """
+    Convert virtual bass to FFmpeg filter parameters.
+
+    The stream keeps its timing and its length. A stream with more than two channels gets no
+    virtual bass.
+
+    :param virtual_bass: The virtual bass, at most one per filter chain.
+    :param sample_rate: Sample rate it plays at.
+    :param channels: Channels of the stream.
+    """
+    if channels > 2:
+        return []
+    cutoff = virtual_bass.cutoff
+    top = cutoff * VIRTUAL_BASS_TOP_RATIO
+    lag = round(VIRTUAL_BASS_LAG_PERIODS / cutoff * sample_rate)
+    decay = math.exp(-1 / (VIRTUAL_BASS_RELEASE_SECONDS * sample_rate))
+    to_mono, from_mono = "", ""
+    if channels == 2:
+        to_mono, from_mono = "pan=mono|c0=0.5*c0+0.5*c1,", ",pan=stereo|c0=c0|c1=c0"
+    # the music waits for the overtones, and as much silence plays out the last of them
+    graph = [
+        "asplit[vb_in][vb_side]",
+        f"[vb_in]adelay=delays={lag}S:all=1[vb_music]",
+        f"[vb_side]{to_mono}apad=pad_len={lag},"
+        f"acrossover=split={cutoff / 2} {cutoff}:order=4th[vb_low0][vb_low1][vb_rest]",
+        "[vb_rest]anullsink",
+    ]
+    for band, (overtones, growth) in enumerate(VIRTUAL_BASS_BANDS):
+        # ld(0) follows the peak of the bass and never reaches 0, ld(1) is the bass at a peak of 1
+        expression = (
+            f"st(0,max(0.0001,max(abs(val(0)),ld(0)*{decay})));st(1,val(0)/ld(0));"
+            f"{overtones}*ld(0)*pow(ld(0)/{VIRTUAL_BASS_REFERENCE_PEAK},{growth})"
+        )
+        graph.append(f"[vb_low{band}]aeval='{expression}':c=same[vb_tones{band}]")
+    graph += [
+        "[vb_tones0][vb_tones1]amix=inputs=2:normalize=0,"
+        f"highpass=f={cutoff},highpass=f={cutoff},lowpass=f={top},lowpass=f={top},"
+        f"volume={VIRTUAL_BASS_GAIN}{from_mono}[vb_tones]",
+        "[vb_music][vb_tones]amix=inputs=2:normalize=0",
+    ]
+    return [
+        ComplexFilter(body=";".join(graph)),
+        f"atrim=start_sample={lag}",
+        "asetpts=PTS-STARTPTS",
+    ]
+
+
+def biquad_coefficients(
+    band_type: str, frequency: float, gain_db: float, q: float, sample_rate: int
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """
+    Return the numerator and denominator of a parametric EQ band as the DSP chain plays it.
+
+    :param band_type: One of `COOKBOOK_BAND_TYPES`.
+    :param frequency: Center or corner frequency in Hz.
+    :param gain_db: Gain of the band in dB, unused for a notch.
+    :param q: Q factor of the band.
+    :param sample_rate: Sample rate the band runs at.
+    """
+    # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
+    a = math.sqrt(10 ** (gain_db / 20))
+    w_0 = 2 * math.pi * frequency / sample_rate
+    alpha = math.sin(w_0) / (2 * q)
+    if band_type == ParametricEQBandType.PEAK:
+        return (
+            (1 + alpha * a, -2 * math.cos(w_0), 1 - alpha * a),
+            (1 + alpha / a, -2 * math.cos(w_0), 1 - alpha / a),
+        )
+    if band_type == ParametricEQBandType.LOW_SHELF:
+        return (
+            (
+                a * ((a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha),
+                2 * a * ((a - 1) - (a + 1) * math.cos(w_0)),
+                a * ((a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha),
+            ),
+            (
+                (a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha,
+                -2 * ((a - 1) + (a + 1) * math.cos(w_0)),
+                (a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha,
+            ),
+        )
+    if band_type == ParametricEQBandType.HIGH_SHELF:
+        return (
+            (
+                a * ((a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha),
+                -2 * a * ((a - 1) + (a + 1) * math.cos(w_0)),
+                a * ((a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha),
+            ),
+            (
+                (a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha,
+                2 * ((a - 1) - (a + 1) * math.cos(w_0)),
+                (a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha,
+            ),
+        )
+    if band_type == ParametricEQBandType.NOTCH:
+        return (1, -2 * math.cos(w_0), 1), (1 + alpha, -2 * math.cos(w_0), 1 - alpha)
+    raise ValueError(f"Unsupported band type: {band_type}")
 
 
 def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
@@ -185,76 +366,39 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
                 else:
                     channel_config.append(f"{channel_id}={channel_id}")
 
-            # Could potentially also be expanded for more than 2 channels
-            filter_params.append("pan=stereo|" + "|".join(channel_config))
+            layout = "stereo"
+            if wide_layout := MULTI_CHANNEL_LAYOUTS.get(input_format.channels):
+                # a stereo pan would drop the other channels of a 5.1 or 7.1 stream,
+                # so the pan keeps the layout and passes each of them on as it is
+                layout = wide_layout
+                channel_config += [
+                    f"{name}={name}" for name in _WIDE_CHANNELS[: input_format.channels - 2]
+                ]
+            filter_params.append(f"pan={layout}|" + "|".join(channel_config))
         for b in dsp_filter.bands:
             if not b.enabled:
                 continue
             channels = ""
             if b.channel != AudioChannel.ALL:
                 channels = f":c={b.channel}"
-            # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
-
-            f_s = input_format.sample_rate
-            f_0 = b.frequency
-            db_gain = b.gain
-            q = b.q
-
-            a = math.sqrt(10 ** (db_gain / 20))
-            w_0 = 2 * math.pi * f_0 / f_s
-            alpha = math.sin(w_0) / (2 * q)
-
-            if b.type == ParametricEQBandType.PEAK:
-                b0 = 1 + alpha * a
-                b1 = -2 * math.cos(w_0)
-                b2 = 1 - alpha * a
-                a0 = 1 + alpha / a
-                a1 = -2 * math.cos(w_0)
-                a2 = 1 - alpha / a
-
+            if b.type in COOKBOOK_BAND_TYPES:
+                (b0, b1, b2), (a0, a1, a2) = biquad_coefficients(
+                    b.type, b.frequency, b.gain, b.q, input_format.sample_rate
+                )
                 filter_params.append(
                     f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
                 )
-            elif b.type == ParametricEQBandType.LOW_SHELF:
-                b0 = a * ((a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha)
-                b1 = 2 * a * ((a - 1) - (a + 1) * math.cos(w_0))
-                b2 = a * ((a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha)
-                a0 = (a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha
-                a1 = -2 * ((a - 1) + (a + 1) * math.cos(w_0))
-                a2 = (a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha
-
+            elif b.type in (ParametricEQBandType.HIGH_PASS, ParametricEQBandType.LOW_PASS):
+                # From https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
+                w_0 = 2 * math.pi * b.frequency / input_format.sample_rate
+                alpha = math.sin(w_0) / (2 * b.q)
                 filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
-                )
-            elif b.type == ParametricEQBandType.HIGH_SHELF:
-                b0 = a * ((a + 1) + (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha)
-                b1 = -2 * a * ((a - 1) + (a + 1) * math.cos(w_0))
-                b2 = a * ((a + 1) + (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha)
-                a0 = (a + 1) - (a - 1) * math.cos(w_0) + 2 * math.sqrt(a) * alpha
-                a1 = 2 * ((a - 1) - (a + 1) * math.cos(w_0))
-                a2 = (a + 1) - (a - 1) * math.cos(w_0) - 2 * math.sqrt(a) * alpha
-
-                filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
-                )
-            elif b.type == ParametricEQBandType.HIGH_PASS:
-                filter_params.append(
-                    _pass_biquad_params(high_pass=True, w_0=w_0, alpha=alpha, channels=channels)
-                )
-            elif b.type == ParametricEQBandType.LOW_PASS:
-                filter_params.append(
-                    _pass_biquad_params(high_pass=False, w_0=w_0, alpha=alpha, channels=channels)
-                )
-            elif b.type == ParametricEQBandType.NOTCH:
-                b0 = 1
-                b1 = -2 * math.cos(w_0)
-                b2 = 1
-                a0 = 1 + alpha
-                a1 = -2 * math.cos(w_0)
-                a2 = 1 - alpha
-
-                filter_params.append(
-                    f"biquad=b0={b0}:b1={b1}:b2={b2}:a0={a0}:a1={a1}:a2={a2}{channels}"
+                    _pass_biquad_params(
+                        high_pass=b.type == ParametricEQBandType.HIGH_PASS,
+                        w_0=w_0,
+                        alpha=alpha,
+                        channels=channels,
+                    )
                 )
     if isinstance(dsp_filter, ToneControlFilter):
         # A basic 3-band equalizer
@@ -350,7 +494,12 @@ def filter_to_ffmpeg_params(  # noqa: C901, PLR0912
             )
 
     # the id rule also rejects the empty "no impulse response selected" value
-    if isinstance(dsp_filter, ConvolutionFilter) and DSP_IR_ID_RE.match(dsp_filter.ir_id):
+    if (
+        isinstance(dsp_filter, ConvolutionFilter)
+        # afir with a stereo impulse response drops every channel past the front pair
+        and input_format.channels <= 2
+        and DSP_IR_ID_RE.match(dsp_filter.ir_id)
+    ):
         ir_rate = irs.get(dsp_filter.ir_id, {}).get("sample_rate", 0)
         # resampling the IR changes the norm irnorm divides by, so the stream is convolved at
         # the IR's own rate

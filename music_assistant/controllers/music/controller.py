@@ -2069,6 +2069,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # its name, images and biography back
             media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
             library_id = media_item.item_id
+        elif isinstance(media_item, Album) and library_id is not None:
+            # done before a copy is picked below, as the clean copy may be the preferred one
+            media_item = await self.mass.metadata.unlink_clean_edition(media_item)
 
         # cache in_library state before the provider fetch overwrites media_item
         in_library_cache: dict[tuple[str, str], bool] = {}
@@ -2275,6 +2278,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 params,
                 user_ids,
                 user,
+                duration=getattr(media_item, "duration", None) or None,
                 provider_report=bool(provider_instance_id),
                 timestamp_reported=progress_timestamp is not None,
             )
@@ -3652,8 +3656,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if ProviderFeature.SEARCH not in prov.supported_features:
             return SearchResults()
 
-        # create safe search string
-        search_query = search_query.replace("/", " ").replace("'", "")
+        # create safe search string, the same for every casing and spacing of a term,
+        # so these share one cache entry (here and on the provider proxy)
+        search_query = " ".join(search_query.replace("/", " ").replace("'", "").split())
+        if not search_query:
+            return SearchResults()
+        # a term with the Turkish capital I with a dot keeps its case: str.lower() turns
+        # that letter into an i with a combining dot, which a provider searches differently
+        if "\u0130" not in search_query:
+            search_query = search_query.lower()
         # use the per-provider cache so repeated and overlapping searches
         # do not hit the provider again
         cache_key = f"{search_query}-{'-'.join(sorted([mt.value for mt in media_types]))}-{limit}"
@@ -4462,6 +4473,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user_ids: list[str],
         user: User | None,
         *,
+        duration: int | None,
         provider_report: bool,
         timestamp_reported: bool,
     ) -> bool:
@@ -4481,7 +4493,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 continue
             entry["timestamp"] = stored_timestamp
             recorded_play = await self._record_completed_play(
-                entry, user_is_resolved=user is not None
+                entry, duration, user_is_resolved=user is not None
             )
             await self._upsert_playlog(entry)
             play_history_written = recorded_play or play_history_written
@@ -4525,7 +4537,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         return timestamp
 
     async def _record_completed_play(
-        self, progress: dict[str, Any], *, user_is_resolved: bool
+        self, progress: dict[str, Any], duration: int | None, *, user_is_resolved: bool
     ) -> bool:
         """Append a completed queue play or a provider's transition to completed."""
         if not user_is_resolved or not progress["fully_played"]:
@@ -4551,10 +4563,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self.database.execute(
             f"INSERT INTO {DB_TABLE_PLAY_HISTORY} "
             "(item_id, provider, media_type, userid, queue_id, timestamp, "
-            "user_initiated, name, image, artists) "
+            "user_initiated, name, image, artists, duration) "
             "VALUES (:item_id, :provider, :media_type, :userid, :queue_id, :timestamp, "
-            ":user_initiated, :name, :image, :artists)",
-            progress,
+            ":user_initiated, :name, :image, :artists, :duration)",
+            {**progress, "duration": duration},
         )
         return True
 

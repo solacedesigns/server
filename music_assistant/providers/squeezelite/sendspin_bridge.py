@@ -51,6 +51,7 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_SYNC_ADJUST, VERBOSE_LOG_LEVEL
+from music_assistant.helpers.audio import two_channel_output_mode
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.providers.sendspin.bridge_manager import SendspinBridgeManagerBase
 from music_assistant.providers.sendspin.bridge_role import (
@@ -227,9 +228,10 @@ MAX_QUICK_FAILURES: int = 3
 # give-up took it out of. A bridge that gives up again before a stream played that much
 # since it was put back stays out, until its player is taken out of a group or put into one.
 REJOIN_ATTEMPT_DELAYS: tuple[int, ...] = (5, 30)
-# The same for the bridge of a player that connected again: it only has to wait for its
-# Sendspin protocol to be attached.
-RECONNECT_REJOIN_DELAYS: tuple[int, ...] = (1, 5, 30)
+# The same for the bridge of a player that connected again, once its Sendspin protocol is
+# attached. A WiiM throws away a stream it is sent in the first seconds after it connected,
+# and may send a pause of its own 5 seconds after it, which would pause the whole group.
+RECONNECT_REJOIN_DELAYS: tuple[int, ...] = (8, 30)
 # How long (seconds) the group of a bridge is remembered after its player disconnected.
 RECONNECT_REJOIN_WINDOW: float = 60.0
 
@@ -727,6 +729,21 @@ class SendspinSqueezeliteBridge:
         """
         self._schedule_rejoin(group, RECONNECT_REJOIN_DELAYS)
 
+    def returns_to_group(self, group_id: str) -> bool:
+        """
+        Return whether the bridge is to return to the Sendspin group of a group player.
+
+        :param group_id: Id of the group player.
+        """
+        if (group := self._rejoin_group) is None:
+            return False
+        return any(
+            (protocol := self.mass.players.get_protocol(client.client_id)) is not None
+            and protocol.player is not None
+            and protocol.player.active_group == group_id
+            for client in group.clients
+        )
+
     def update_name(self) -> None:
         """
         Give the Sendspin client of the bridge the name its player has now.
@@ -1052,8 +1069,8 @@ class SendspinSqueezeliteBridge:
             and "flc" in self._client.supported_codecs
             and not self._flac_failed
         )
-        output_channels = self.mass.streams.audio.get_output_channels(
-            self.protocol, self.protocol.protocol_id
+        output_channels = two_channel_output_mode(
+            self.mass.streams.audio.get_output_channels(self.protocol, self.protocol.protocol_id)
         )
         return AudioFormat(
             content_type=ContentType.FLAC if flac else ContentType.from_bit_depth(bit_depth),
@@ -1803,6 +1820,16 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         """Stop all bridges and unsubscribe event listeners."""
         self._groups_to_return_to.clear()
         await super().close()
+
+    def returns_to_group(self, protocol_id: str, group_id: str) -> bool:
+        """
+        Return whether the bridge of a protocol brings itself back to a group player.
+
+        :param protocol_id: The id of the squeezelite protocol.
+        :param group_id: Id of the group player.
+        """
+        bridge = self._bridges.get(protocol_id)
+        return bridge is not None and bridge.returns_to_group(group_id)
 
     def get_transport_command_target(self, protocol_id: str) -> str | None:
         """

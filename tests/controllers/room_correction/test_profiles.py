@@ -84,14 +84,14 @@ def _hold_profile_writes(
 ) -> tuple[threading.Event, threading.Event]:
     """Hold the next write of a profile.json until released, telling when it has started."""
     started, release = threading.Event(), threading.Event()
-    write_json = profiles_module._write_json
+    write_json = profiles_module.write_json
 
     def _write_held(path: str, data: dict[str, Any]) -> None:
         started.set()
         release.wait()
         write_json(path, data)
 
-    monkeypatch.setattr(profiles_module, "_write_json", _write_held)
+    monkeypatch.setattr(profiles_module, "write_json", _write_held)
     return started, release
 
 
@@ -317,7 +317,7 @@ async def test_a_player_switches_between_its_own_profiles(mass: MusicAssistant) 
         enabled=False, filters=[GainFilter(enabled=True), SafetyLimiterFilter(enabled=True)]
     )
     assert controller.list_profiles(PLAYER_ID) == [
-        RoomCorrectionProfile.from_dict(second.to_dict()),
+        RoomCorrectionProfile.from_dict({**second.to_dict(), "options": {"virtual_bass": False}}),
         renamed,
     ]
     assert renamed.name == "Sofa left"

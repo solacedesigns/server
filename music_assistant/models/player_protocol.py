@@ -164,13 +164,15 @@ class PlayableFormat:
 
     The deliveries are the only ways the player takes a stream in the codec, in order of
     preference. None declared leaves it to the traits of its protocol, see
-    `PlayerProtocol.deliveries_for`.
+    `PlayerProtocol.deliveries_for`. The channels are the channel counts the player takes a
+    stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1.
     """
 
     codec: ContentType
     sample_rates: tuple[int, ...]
     bit_depths: tuple[int, ...]
     deliveries: tuple[Delivery, ...] = ()
+    channels: tuple[int, ...] = (2,)
 
 
 def playable_formats_for(
@@ -1426,6 +1428,15 @@ class PlayerProtocol(ABC):
             "play_announcement needs to be implemented when PlayerFeature.PLAY_ANNOUNCEMENT is set"
         )
 
+    @asynccontextmanager
+    async def prepare_select_source(self, source: str) -> AsyncIterator[None]:
+        """
+        Scope provider preparation across auto-power and the ensuing source selection.
+
+        :param source: The source(id) that is about to be selected.
+        """
+        yield
+
     async def select_source(self, source: str) -> None:
         """
         Handle SELECT SOURCE command on the player.
@@ -1491,6 +1502,10 @@ class PlayerProtocol(ABC):
         if the 'needs_poll' property is True.
         """
         raise NotImplementedError("poll needs to be implemented when needs_poll is True")
+
+    async def can_restart_lost_stream(self) -> bool:
+        """Check for a source change at the device before recovering a lost stream."""
+        return True
 
     async def refresh_volume(self) -> None:  # noqa: B027
         """
@@ -1935,7 +1950,9 @@ class PlayerProtocol(ABC):
         return frozenset(identifiers)
 
     @final
-    def get_supported_sample_rates(self, codec: ContentType | None = None) -> list[tuple[int, int]]:
+    def get_supported_sample_rates(
+        self, codec: ContentType | None = None, channels: int = 2
+    ) -> list[tuple[int, int]]:
         """
         Return the resolved (sample_rate, bit_depth) pairs the player can play.
 
@@ -1944,8 +1961,12 @@ class PlayerProtocol(ABC):
 
         :param codec: Return the pairs the player plays this codec in (see
             ``playable_formats``); a codec it lists no format for gets every pair.
+        :param channels: The channel count of the stream: the pairs come from the formats that
+            list it.
         """
-        playable_formats = self.playable_formats
+        playable_formats = [
+            playable for playable in self.playable_formats if channels in playable.channels
+        ]
         if self.declares_supported_sample_rates:
             declared = {
                 (sample_rate, bit_depth)

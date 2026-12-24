@@ -25,6 +25,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
 - [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
 - [Audio Overlay](#audio-overlay)
+- [Multi-channel Streams](#multi-channel-streams)
 - [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)
 - [DSP loudness filter](#dsp-loudness-filter)
 - [Stream Types](#stream-types)
@@ -135,11 +136,11 @@ Supporting modules in `helpers/`:
 ### Buffer Modes
 
 - **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping a fifth of the window, at most 60 seconds (`PLAYED_AUDIO_RETENTION`), of played audio for skipping back: 12 seconds on Minimal, 60 on Balanced and Maximum
-- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
+- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A new reader first gets the last seconds the reader before it took, as many as the station buffers before it starts: that player drops what its first request read, so its second one would start without a reserve otherwise. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
 
 ### Filling and Reading
 
-Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
+Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. A radio station needs two: one that sends no burst at its start fills one chunk per second, so a player that starts on a single chunk runs dry before the next one is in. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
 
 Playback reads through `get_stream()`. It hands out the buffered chunks as they are, and runs them through ffmpeg only when filters apply or another PCM format is asked for. Underneath it, `get_raw_stream()` reads the stored PCM from the seek position on and applies the gain of volume normalization when it is given a gain stage.
 
@@ -163,9 +164,10 @@ Once its source is opened, a buffer also knows the length of the item: `source_d
 A player that moves on to another track by itself, after a skip on the speaker or a track it gave up
 on, leaves the old track's buffer filling. On a provider with a stream limit that buffer holds the
 slot the new track needs, so the single-item route cancels it once the player asks for another track
-and no open request still streams the old one. A track whose buffer still holds its audio from the start
-(`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request for it cancels nothing: a new
-leader of a group asks again for the track that plays now after the old leader fetched the next one.
+and no open request still streams the old one. A track whose buffer still holds its audio from
+where its stream starts (`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request
+for it cancels nothing: a new leader of a group asks again for the track that plays now after the old
+leader fetched the next one.
 
 - **Users**: a buffer keeps track of its users (`BufferUser`). `get_buffer()` lists whoever only waits for the first audio, `get_raw_stream()` every open read stream (a speaker's request, a direct PCM consumer, the flow stream and the fade-in it collects ahead of time, a fade into the next track), and `get_queue_item_stream()` holds one user from the moment it takes the buffer until it ends, so the wait for a source slot and the time before its first read count as well.
 - **Claims**: a stream also claims the queue item it decided to play (`ItemClaims`). The claim is on the item, so it holds whichever buffer the item has or gets, also before the stream has it and when someone else creates it: the item stream for its whole life, the flow stream from the moment it selects a track. The route that serves a single item to a speaker claims it as well (`claim_item()`), from the moment it accepts the request until the request ends, so a queue change while the response is set up leaves the track the speaker asked for alone. Every stream takes its own claim away when it ends. A claim counts for the playback session its stream is part of, and no longer once the queue the item is on plays in another session or in none.
@@ -247,18 +249,18 @@ A library track often has several copies: a local file, the same track on one or
   - The search runs when an item's stream details are resolved, in practice the first time: for the item playback starts on that delays its start, for the items after it that is the next-track preparation, while the item before it plays.
   - A reselection around a source at its stream limit does not search for a better copy.
 - A match is stored as an unclaimed mapping, so a playback-time match never merges library items; a match of unknown quality is only stored, as it can not be judged against the threshold, and later plays learn its quality.
-- A track no service has keeps the chosen copy, and a service without a match is not searched for that track again for a week (a `mass.cache` entry, which every search for a copy writes and honours, keyed on the track's database id for a library track and on its uri for any other track).
+- A track no service has keeps the chosen copy, and a service without a playable match is not searched for that track again for a week (a `mass.cache` entry, which every search for a copy writes and honours, keyed on the track's database id for a library track and on its uri for any other track).
 
-**No playable copy.** A track without candidates whose own sources list every copy as unplayable (every mapping flagged unavailable, as a playlist entry its service only lists) is searched for on the other streaming services the playback user may use, with the same strict match, up to the first match and within one `UNPLAYABLE_TRACK_MATCH_TIMEOUT` for the whole search.
+**No playable copy.** A track without candidates whose own sources list every copy as unplayable (every mapping flagged unavailable, as a playlist entry its service only lists) is searched for on the other streaming services the playback user may use, with the same strict match, up to the first playable match and within one `UNPLAYABLE_TRACK_MATCH_TIMEOUT` for the whole search.
 
 - While the provider proxy is active and library items are linked through MusicBrainz (the metadata setting `link_providers_via_musicbrainz`), the recording MusicBrainz links the track to is looked up in the proxy's aggregate first, never at the mirror, so the wait gains no MusicBrainz request, and within half of the search's time, so the search keeps time of its own. A service the recording links to is asked for that track, which is taken when the strict match holds; the services without such a track are searched. A linked track that is not the track, or can not be fetched, leaves its service to the search and is not remembered as a miss. The other searches for a copy have half the time and skip this step, as the aggregate may take up to five seconds.
 - A service is searched even while it has no free stream slot, as the copy found waits for a slot like any other.
 - A track whose copy is merely unreachable, its provider not loaded, is not searched, and neither is any track on a reselection around a source at its stream limit.
 - The match is stored so a later play finds it without a search: on a library track as an unclaimed mapping, on any other track on a database row made from the track as its service lists it, with the match as an unclaimed mapping (`MediaControllerBase.store_found_copies`).
   - That row stays out of the user's library (no `in_library` flag is set for it and creating it signals no media item event; adding the match signals the usual update), and the queue finds it through the track's own mapping when it loads the track again.
-- A service without a match is remembered as above, and the queue leaves such a playlist entry out once every service it would be searched on had no match (see the player queues README).
+- A service without a playable match is remembered as above, and the queue leaves such a playlist entry out once every service it would be searched on had none (see the player queues README).
 
-**Every copy at its stream limit.** When every known copy of a track is at its stream limit while its audio is fetched for playback, `get_audio_buffer()` searches the other streaming services the playback user may use once: only those that can start a stream right now, up to the first match, and within `STREAM_SLOT_MATCH_TIMEOUT` or what is left of the wait for a slot, whichever is shorter. A service without a match is remembered as above, and a match on a library track is stored as an unclaimed mapping. The preparation of the next track does not search.
+**Every copy at its stream limit.** When every known copy of a track is at its stream limit while its audio is fetched for playback, `get_audio_buffer()` searches the other streaming services the playback user may use once: only those that can start a stream right now, up to the first playable match, and within `STREAM_SLOT_MATCH_TIMEOUT` or what is left of the wait for a slot, whichever is shorter. A service without a playable match is remembered as above, and a match on a library track is stored as an unclaimed mapping. The preparation of the next track does not search.
 
 Accounts set to step in when a closer one is busy are ranked apart and follow all other candidates, so they only serve a stream that none of those can.
 
@@ -342,7 +344,7 @@ The routes keep a few records of the requests they serve, each for the playback 
 
 `QueueStreamRequests` (`queue_stream_requests.py`) keeps these records, apart from what the first request settled for an item, which `ItemDelivery` keeps.
 
-A player can close a stream that does not end by itself: the flow stream before it went out to its end, or the stream of a radio station. Unless the player was stopped or the queue moved on to another session, the player then has `LOST_STREAM_GRACE` seconds to ask for a stream of the session again. A polled player is polled first, and gets `LOST_STREAM_POLL_SETTLE` seconds more to report what that poll found. When it asked for none and still plays the queue, the queue restarts where it plays now, a radio station only while it is still the current item (`restart_lost_flow_stream()`, once per session and at most `LOST_FLOW_RESTART_LIMIT` times within `LOST_FLOW_RESTART_WINDOW` seconds).
+A player can close a stream that does not end by itself: the flow stream before it went out to its end, or the stream of a radio station. Unless the player was stopped or the queue moved on to another session, the player then has `LOST_STREAM_GRACE` seconds to ask for a stream of the session again. A polled player is polled first, and gets `LOST_STREAM_POLL_SETTLE` seconds more to report what that poll found. The player protocol can prevent a restart by returning `False` from `can_restart_lost_stream()`. The default allows it. HEOS refreshes its current source and allows a restart only when it reports local music, which includes Music Assistant's URL stream. If the check fails, the queue does not restart. When the player asked for no stream and still plays the queue, the queue restarts where it plays now, a radio station only while it is still the current item (`restart_lost_flow_stream()`, once per session and at most `LOST_FLOW_RESTART_LIMIT` times within `LOST_FLOW_RESTART_WINDOW` seconds).
 
 - A player that asks to continue the flow stream or the stream of a radio station after the bytes it holds (a `Range` request) gets a `416`, and the queue restarts: a new stream can not continue the old one. A Cast receiver sends such a request after it lost the connection; an Android player (such as Fully Kiosk) sends one when it reopens a radio station, and gives up on a `200`.
 - A flow stream that already went out to its end gets a `404`, as a player that opens it again (Sonos reconnects to a stream url that ended) would replay the current track. A range request gets a `416` instead, which lets a Cast receiver play out what it holds and finish.
@@ -551,7 +553,7 @@ A provider declares the media types it is offered in `media_types` (tracks only 
 
 The nightly background scan only reads tracks of the local filesystem providers (`FILESYSTEM_PROVIDER_DOMAINS` in `music_assistant/constants.py`). On a streaming service it would pull whole tracks that nobody listens to, which the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md) rules out: a track of a streaming service is only analysed from the audio its play fetches anyway. This limit is deliberate and must stay.
 
-A scan run stops when its time budget is spent, so a large library takes several nights. The scan walks its candidates once per run and starts with the tracks without a known artist (their only artist is `[unknown]`), as an AcoustID lookup can name them. A track a provider declines, such as one whose AcoustID lookup found no match and is still in its retry cooldown, is passed over without decoding it.
+A scan run stops when its time budget is spent, so a large library takes several nights. A multi-channel file is decoded to the stereo mix a stereo player plays, so the scan measures what a play of the track measures. The scan walks its candidates once per run and starts with the tracks without a known artist (their only artist is `[unknown]`), as an AcoustID lookup can name them. A track a provider declines, such as one whose AcoustID lookup found no match and is still in its retry cooldown, is passed over without decoding it.
 
 A live source (`MediaType.AUDIO_SOURCE`) has no buffer. `get_audio_source_stream()` hands its audio to `AudioAnalysisController.start_source_analysis()`, which offers it only to providers that declared `AUDIO_SOURCE`, and only when the source allows it (`AudioSource.allow_audio_analysis`, set by the plugin for a live input such as a line-in, unless the user disabled it in the settings of that input; off for what a streaming service delivers to a receiver). With no such provider nothing is started and the stream copies no audio. The session runs in realtime while the stream does and the source its session holds allows it (a plugin whose setting changes hands the session the rebuilt source with `AudioSourceSessions.refresh()`): audio is fed in one-second blocks without ever waiting, dropped beyond `LIVE_SOURCE_BACKLOG_SECONDS` while a provider falls behind, and a failure of the analysis switches it off for the rest of the stream instead of failing the stream. One worker owns the session from the providers' start to the end of the stream, and releases all of it at whatever stage it ends. Nothing of it is stored: no result, no failure, no place in the background scan.
 
@@ -560,7 +562,7 @@ A radio station has one session, shared by every buffer that plays it: a later b
 A provider can report what plays in a live source or on a radio station with `AudioAnalysisProvider.report_stream_metadata()`, which `AudioAnalysisController.show_stream_metadata()` hands to the session. It returns whether the report is accepted; on False the provider stops recognising for that session. Reported metadata is display only and never stored. A recogniser returns quickly from `process_pcm_chunk` and recognises in a throttled task of its own (one sample every 30 to 60 seconds).
 
 - **Live source**: it is shown on the source's session (`AudioSourceSessions.show_analysis_metadata()`) while the owning plugin has reported nothing itself (`AudioSourceSession.stream_metadata_reported`), and only for the stream the analysis follows. It is withdrawn when the session ends or the reporting provider leaves it.
-- **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork and the ICY title Music Assistant relays all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
+- **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork, the ICY title Music Assistant relays and the lookup of the currently playing track (such as for the favorite button) all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
@@ -714,21 +716,141 @@ audio stream:
   which is why the queue controller restarts playback on an audible change. For the same
   reason a seek can momentarily shift the overlay position — acceptable for ambient content.
 
+## Multi-channel Streams
+
+A stream has one of three widths: stereo, 5.1 (six channels) or 7.1 (eight channels,
+`MULTI_CHANNEL_LAYOUTS`). There is no other width: a source of four channels plays in a 5.1
+stream on a player that takes one, and is folded to stereo on every other player.
+
+**Which width a stream gets** is answered in one place, `StreamsAudio.stream_channel_count()`
+(`queue_item_channel_count()` for a queue item). It is more than two only when all of this holds:
+
+- the output channels setting of the protocol that renders the audio asks for 5.1 or 7.1.
+  For a queue item that is the protocol a play request picks
+  (`PlayerController.get_next_play_protocol()`): the output of the session that plays or is
+  paused, else the one a fresh start selects, so audio prepared ahead of a start has the
+  layout the start plays;
+- the playable formats of that protocol list that channel count for the codec the stream goes
+  out in. A layout the codec is not listed in gives stereo, never the next smaller layout;
+- the protocol plays alone at this moment: a group, a player that leads other players right
+  now and a player that plays along with another one or in a group get stereo. Whether the
+  protocol can sync other players plays no part.
+
+**The members of a player** so decide the width of the streams it starts: a player that is
+set to 5.1 or 7.1 gets stereo for a stream that starts while a member plays along, and its
+layout again for one that starts after the last member left. A change of width alone never
+restarts a stream: a stream keeps the width it started with, and the next start (a play, a
+seek, a next or previous track by command, a resume after a stop) takes the width the player
+gets by then. A player with DSP that its protocol cannot keep per device in a group restarts
+playback on a change of members for that reason, and that start has the width the members
+give. One playback session can so hold two widths:
+
+- a flow stream plays on in its width. The audio of an item is read in the width its player
+  gets at that moment, and converted where the stream reads it: after a member joined a 5.1
+  stream, a 5.1 file that follows fills the front pair, folded to stereo. An item the stream
+  already reads ahead for a crossfade keeps the layout it is read in;
+- the stream of a next track that a player takes ahead of time has the width of its own
+  start, which can differ from that of the track before it. Two tracks of different widths
+  play gapless without a crossfade: a crossfade is mixed in one layout, and what follows its
+  overlap is the start of the next stream.
+
+Two limits are accepted. On a protocol whose members share one stream, a member that joins a
+player playing 5.1 or 7.1 gets that stream until the leader's next start: no protocol with a
+shared stream lists 5.1 or 7.1, and a protocol that converts per member is not affected. And a
+player whose last member left plays stereo until its next start.
+
+The buffer, the PCM format of an item, of a flow stream and of a live source, the output
+format and the announcement route all ask it. What a stream sends to its player has one
+layout from its start to its end, whatever its sources and their buffers hold. The sample
+rates of such a stream come from the playable formats that list the layout. Every item of the
+stream plays in the layout, so a mixed queue never changes format:
+
+| Source | In a 5.1 stream | In a 7.1 stream |
+|---|---|---|
+| Mono | On front left and right, at its own level (see stereo sources below) | The same |
+| Stereo | On front left and right (see stereo sources below) | The same |
+| Four channels (quad) | Its own channels, centre and LFE silent | The same, sides silent too |
+| 5.1 | As it is | Its own channels, sides silent |
+| 7.1 | Folded: its six 5.1 channels play 4.65 dB lower and each side joins its back at -7.66 dB, so the sum can not clip | As it is |
+
+**The buffer** holds the channels of its source: one and two channels as they are, whatever the
+stream, and a wider source in stereo for a player that gets stereo when the item is prepared,
+else in 5.1 up to six channels and in 7.1 above that, never in more channels than the player
+gets then. FFmpeg folds where the source is decoded into the buffer, with `rematrix_maxval=1`
+so that the fold has the same level in every sample format. A buffer of another width than
+the stream that reads it is converted where it is read (`get_stream()`): a narrower one is
+widened, mono duplicated to the front pair first, and a wider one (a 5.1 buffer for a stereo
+flow stream that started before the last member left) is folded. A buffer of a wider source
+that holds another channel count than its player gets now (the setting changed, the player
+joined a group) is not valid for any read (`is_valid()`), so every path that reuses a buffer
+makes a new one. A buffer of more than two channels has the byte bound of a DSD buffer.
+
+**Stereo sources.** The stereo sources setting (`get_stereo_sources()`, stored and looked up like
+the output channels) of the protocol whose layout the stream gets, found the same way, says how a
+mono or stereo item plays in a 5.1 or 7.1 stream. Front speakers only, the default, is the
+widening above. All speakers also plays each side on every speaker of that side, at its own
+level, with the centre and the LFE silent. Upmix runs FFmpeg's `surround` filter: what both sides
+share goes to the centre and what they do not to the surround speakers. It runs with the LFE
+channel silent, as a receiver that manages its own bass would otherwise play the bass twice, and
+with its look-ahead of 2048 samples (half its window, at every sample rate) padded at the end and
+trimmed off the start, so every sample keeps its position and the item keeps its length. No gain
+makes up for the upmix: next to the source it plays quieter or louder, with the content and the
+layout. A mono source is duplicated to stereo first. A source of more than two channels is never
+placed this way, also where its buffer holds it folded to stereo.
+The placement is a filter of the read of an item from its buffer (`get_queue_item_stream()`),
+after the volume normalization of the item and in place of FFmpeg's own widening, which would
+run ahead of every other filter. Only there is the channel count of the item known, so a queue
+that mixes stereo and 5.1 items keeps one format and a crossfade mixes two streams of the full
+layout. The analysis of a queue item reads its buffer and never sees the placement. A live source
+follows the setting where it is widened (`_iter_audio_source_pcm()`), on the player of its
+session, and its analysis gets the audio after the placement. An announcement and the audio
+overlay stay on the front pair. Accepted: the upmix works in windows, so a read that starts
+elsewhere in an item (a seek, a restart, where a smart fade hands over to the rest of the item)
+can place the sound a little differently from there on than one continuous read; no sample is
+lost or moved.
+
+**Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
+followed by SL SR. A WAV stream of more than two channels gets the extensible header with the
+speaker mask of the layout, one of one or two channels the plain 44-byte header. PCM of more
+than two channels that is read from a process as it comes is cut in whole frames
+(`iter_whole_pcm_frames()`), as a pipe read can end inside a frame of six or eight channels. An
+announcement and the audio overlay play on the front pair.
+
+**Analysis** never gets more than two channels: a mono buffer is read as it is, and a buffer
+of more than two channels is folded to stereo per chunk in the analysis executor
+(`fold_pcm_to_stereo()`, the same mix as FFmpeg's fold), once for the providers of a session
+that read close together. A buffer that holds its source in another channel count (a 7.1
+source in a 5.1 buffer, four channels in a 5.1 buffer) is not analysed: its stereo mix is not
+the one a stereo play of the item measures. Only the count is compared, so six channels in
+another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
+
+**DSP** on a stream of more than two channels: the filters that take any channel count
+(equalizer bands, tone controls, gain, compressor, limiter) run on every channel. The preamp
+per channel of the equalizer sets the front pair and passes the other channels on as they are.
+Room correction, convolution and the filters that exist for two channels only (balance, stereo
+width, crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
+restarts playback.
+
 ## Changing the DSP while a stream plays
 
 A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead
 of the process that encodes the stream. A stream with the stage plays a DSP change without a
 restart. Any other stream runs in one process as before, and a DSP change restarts it. The
 player's room correction runs in that process too, ahead of the filters, and a change of what
-it plays counts as a DSP change.
+it plays counts as a DSP change. A room correction session can replace it in memory by a
+version it previews (`set_room_correction_preview`), and switch it and the DSP off for a test
+signal (`set_dsp_bypass`). The DSP details name the profile that plays, and none for a preview.
+Their state is that of the player's DSP, so it is disabled while a correction plays with the DSP off.
+An output whose audio either one changes is never reported bit perfect.
 
 A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
 only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So
 the output plan puts a limiter right after the correction while the player's DSP is off, built
 as a Safety Limiter filter at its defaults and listed as one in the DSP details. With the DSP
-on it adds none, the chain after the correction is the user's own. The limiter of volume
-normalization sits ahead of the correction and follows its own rule: it stays while the
-player's DSP is off, so such a stream can have both.
+on it adds none, the chain after the correction is the user's own. Every version of a preview
+follows the same rule, also the one without correction. The limiter of volume normalization
+sits ahead of the correction and follows its own rule: it stays while the player's DSP is off,
+so such a stream can have both.
 
 Which stream gets the stage:
 
@@ -740,6 +862,9 @@ Which stream gets the stage:
   after them runs in one process again.
 - A DSP change that is no save, as after a group change or a removed impulse response, starts
   no such 5 minutes.
+- A stream that starts while a room correction session holds the player's DSP live
+  (`hold_dsp_live`): from its start or its last command until it is saved, ends or closes as
+  idle. A hold counts as those 5 minutes do, for a Sendspin session too.
 - A stream whose output plan plays the player's loudness (see
   [DSP loudness filter](#dsp-loudness-filter)), also without a save. A group that cannot run
   DSP plays no loudness, so its stream gets no stage for it.

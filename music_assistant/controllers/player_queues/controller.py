@@ -101,6 +101,7 @@ from music_assistant.controllers.player_queues.helpers import (
     is_dynamic_source,
     is_finite_radio,
     is_running_low,
+    media_item_with_image,
     play_request_deadline,
 )
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
@@ -169,6 +170,10 @@ _WIRE_SOURCE_MEDIA_TYPES: Final = frozenset(
 
 # how many times play_index will try to load an item before giving up
 _MAX_LOAD_ATTEMPTS: Final = 5
+
+# how many items after the current one are tried for the next playable item; loading and
+# looking up the next item share it, so a lookup always finds the item a load settled on
+_NEXT_ITEM_LOOKAHEAD: Final = 10
 
 # the listing whose order an album or playlist plays in
 _PLAYBACK_LISTINGS: Final[dict[MediaType, ListingType]] = {
@@ -334,7 +339,7 @@ class PlayerQueuesController(
         self._unsaved_queue_ids: set[str] = set()
         # one move of a player's stored queue to its queue id at a time, by player id
         self._adoption_locks: dict[str, asyncio.Lock] = {}
-        # the queues whose players hand them over while they play (see changing_hands)
+        # the queues that follow no report of any player for now (see changing_hands)
         self._queues_changing_hands: set[str] = set()
         # stateful helper services (own per-queue state + lifecycle), constructed with self
         self._autoplay = Autoplay(self)
@@ -1253,8 +1258,8 @@ class PlayerQueuesController(
         :return: Managed background task for the playlist update.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        uris = self._playlist_uris(queue_id)
-        return await self.mass.music.playlists.add_playlist_tracks(db_playlist_id, uris)
+        items = await self._playlist_items(queue_id)
+        return await self.mass.music.playlists.add_playlist_items(db_playlist_id, items)
 
     @api_command(
         "player_queues/save_as_playlist",
@@ -1270,9 +1275,9 @@ class PlayerQueuesController(
         :return: Managed background task that fills the new playlist.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        uris = self._playlist_uris(queue_id)
+        items = await self._playlist_items(queue_id)
         playlist = await self.mass.music.playlists.create_playlist(name)
-        return await self.mass.music.playlists.add_playlist_tracks(playlist.item_id, uris)
+        return await self.mass.music.playlists.add_playlist_items(playlist.item_id, items)
 
     @api_command(
         "player_queues/stop",
@@ -1765,9 +1770,11 @@ class PlayerQueuesController(
         """
         Let queues follow no report of any player while their players hand them over.
 
-        At the end of the block each queue follows the player it belongs to then.
+        Also for a player that plays something else than its queue meanwhile, such as a room
+        correction test signal. At the end of the block, or once it starts playback of its own,
+        each queue follows the player it belongs to then.
 
-        :param queue_ids: The queues that change players.
+        :param queue_ids: The queues that change players, or whose player plays something else.
         """
         self._queues_changing_hands.update(queue_ids)
         try:
@@ -2137,8 +2144,8 @@ class PlayerQueuesController(
             queue_item = self.get_item(queue_id, next_index)
             if queue_item is None:
                 raise QueueEmpty("No more tracks left in the queue.")
-            if idx >= 10:
-                # we only allow 10 retries to prevent infinite loops
+            if idx >= _NEXT_ITEM_LOOKAHEAD:
+                # we only allow so many retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
             try:
                 # a repeat plays the item over from the start, not from where it was left off
@@ -2586,7 +2593,7 @@ class PlayerQueuesController(
         else:
             index = cur_index
         # At this point index is guaranteed to be int
-        for skip in range(5):
+        for skip in range(_NEXT_ITEM_LOOKAHEAD):
             if (next_index := self._get_next_index(queue_id, index + skip)) is None:
                 break
             next_item = self.get_item(queue_id, next_index)
@@ -3758,6 +3765,8 @@ class PlayerQueuesController(
         # always update session id when we start a new playback session
         session_id = shortuuid.random(length=8)
         queue_data.session_id = queue_data.started_session_id = session_id
+        # what its player plays from here is its own
+        self._queues_changing_hands.discard(queue_id)
         self.release_unneeded_audio(queue_id)
         # a stream slot that is kept for the queue on a provider it does not go on with
         # from here, as after a replace, is free to everyone again
@@ -3926,8 +3935,8 @@ class PlayerQueuesController(
             return queue_id
         return self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
 
-    def _playlist_uris(self, queue_id: str) -> list[str]:
-        """Return the URIs of the queue's playlist-compatible items, checking player access."""
+    async def _playlist_items(self, queue_id: str) -> list[PlaylistPlayableItem]:
+        """Return the queue's playlist-compatible items, checking player access."""
         self._check_player_permission(queue_id)
         if not (queue := self.get(queue_id)):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
@@ -3939,12 +3948,15 @@ class PlayerQueuesController(
                 translation_owner=self.translation_owner,
                 translation_args=[queue.display_name],
             )
-        uris = [
-            item.uri for item in queue_items if item.uri and item.media_type in PLAYLIST_MEDIA_TYPES
-        ]
-        if not uris:
+        items: list[PlaylistPlayableItem] = []
+        # the queue can change while the loop is suspended
+        for item in list(queue_items):
+            await asyncio.sleep(0)  # yield to eventloop
+            if item.media_item and item.media_type in PLAYLIST_MEDIA_TYPES:
+                items.append(cast("PlaylistPlayableItem", media_item_with_image(item)))
+        if not items:
             raise InvalidDataError("No valid items in queue to save as playlist.")
-        return uris
+        return items
 
     @contextmanager
     def _own_play_action(self, queue_id: str) -> Iterator[None]:
