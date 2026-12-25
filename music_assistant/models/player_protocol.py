@@ -409,6 +409,11 @@ class PlayerProtocol(ABC):
         return True
 
     @property
+    def requires_zero_wav_data_size(self) -> bool:
+        """Return whether the player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
+        return False
+
+    @property
     def default_icy_metadata(self) -> IcyMetadata | None:
         """
         Return the track info to send inside an endless stream when the user picked none.
@@ -437,6 +442,16 @@ class PlayerProtocol(ABC):
         that only apply to HTTP streams.
         """
         return True
+
+    @property
+    def follows_source_play_times(self) -> bool:
+        """
+        Return if the player plays a live source at the play times that source gives, if any.
+
+        Those are the times of ``get_audio_source_timing`` on the provider of the source. A
+        player that does not follow them plays the audio of a live source as it arrives.
+        """
+        return False
 
     @property
     @final
@@ -654,6 +669,22 @@ class PlayerProtocol(ABC):
         the next item on it.
         """
         return False
+
+    def pull_channel_count(self, source_channels: int | None) -> int | None:
+        """
+        Return the channel count this protocol pulls the audio of a source in, or None.
+
+        None, the default, is for a protocol that plays the stream of the streams controller
+        as it is (see `StreamsAudio.stream_channel_count`). A protocol that pulls raw PCM
+        (`StreamsController.get_stream()`) and converts it for each of its players itself
+        returns the count it asks for there: 2, 6 (5.1) or 8 (7.1). The audio of a queue
+        item is kept ready for that count, and two items are mixed into each other only when
+        they are pulled in the same count.
+
+        :param source_channels: Channel count of the source, None for the most channels the
+            protocol pulls any source in.
+        """
+        return None
 
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
@@ -1004,6 +1035,20 @@ class PlayerProtocol(ABC):
         `live_session_members`), which leads the session from then on. Without it, the group
         stops the session and forms it anew around another leader, with a short gap.
         The answer may depend on what the player plays at the moment it is asked.
+        """
+        return False
+
+    @property
+    def hands_over_own_queue(self) -> bool:
+        """
+        Return whether the own queue of this player plays on when it leaves the group it leads.
+
+        A `set_members` call with only this player's own id in `player_ids_to_remove` then keeps
+        the group playing, led by a member the devices pick, and moves the playing queue of this
+        player to the player of that member (`move_playing_queue`) before it returns. A call that
+        returns without that move leaves the queue to be stopped and started again on a member,
+        as it is without this. The answer may depend on what the player plays at the moment it
+        is asked.
         """
         return False
 

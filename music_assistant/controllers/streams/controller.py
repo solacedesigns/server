@@ -802,7 +802,7 @@ class StreamsController(CoreController):
             return media.uri
         # Determine flow_mode from the playback method setting of the protocol that plays it.
         # This is done here (just-in-time) because the player's protocol determines this
-        flow_mode = _plays_as_flow(protocol_player, media.media_type)
+        flow_mode = plays_as_flow(protocol_player, media.media_type)
         if protocol_player is not None:
             # the flow stream is not the stream of the item it starts with. A position-based
             # url plays whatever the queue holds there once it is fetched, so it is not tied
@@ -950,7 +950,7 @@ class StreamsController(CoreController):
         :param player: The protocol that renders the stream.
         :param queue_item: The queue item the stream carries.
         """
-        source_is_lossy = not _plays_as_flow(
+        source_is_lossy = not plays_as_flow(
             player, queue_item.media_type
         ) and self._item_delivery.source_is_lossy(
             queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
@@ -1339,7 +1339,7 @@ class StreamsController(CoreController):
             protocol_player = (
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
-            if _plays_as_flow(protocol_player, media.media_type):
+            if plays_as_flow(protocol_player, media.media_type):
                 return self._queue_flow_pcm(
                     media.source_id, media.queue_item_id, media.queue_session_id, pcm_format
                 )
@@ -3269,6 +3269,7 @@ class StreamsController(CoreController):
             mix_overlay,
             session_id,
             player_id,
+            pulled=True,
         )
         # the HTTP route and the flow stream record the first chunk that goes out to the
         # player; this stream is handed to the player provider itself, so record it here, on
@@ -3282,7 +3283,7 @@ class StreamsController(CoreController):
         )
         return self._count_as_output_stream(inner_stream)
 
-    def _item_audio_input(
+    def _item_audio_input(  # noqa: PLR0913
         self,
         queue: PlayerQueue,
         queue_item: QueueItem,
@@ -3294,6 +3295,8 @@ class StreamsController(CoreController):
         session_id: str | None,
         player_id: str | None,
         consumer_connected: Callable[[], bool] | None = None,
+        *,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the single item stream of a queue item, as PCM.
@@ -3309,6 +3312,7 @@ class StreamsController(CoreController):
         :param session_id: The playback session the stream belongs to.
         :param player_id: The id the player fetches the stream under.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
+        :param pulled: Whether a protocol pulls the stream as raw PCM.
         """
         audio_input: AsyncGenerator[bytes]
         if player is not None and _item_mix_mode(crossfade_mode, fade_in_pending) is not None:
@@ -3325,6 +3329,7 @@ class StreamsController(CoreController):
                 session_id=session_id,
                 consumer_connected=consumer_connected,
                 player_id=player_id,
+                pulled=pulled,
             )
         else:
             # no crossfade, just a regular single item stream
@@ -3501,6 +3506,7 @@ class StreamsController(CoreController):
             chunk_size=chunk_size,
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
+            zero_wav_data_size=player.requires_zero_wav_data_size,
         )
 
     async def _pace_live_item_stream(
@@ -4135,7 +4141,7 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     return None
 
 
-def _plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
+def plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
     """
     Return whether a queue plays as one continuous (flow) stream rather than one per item.
 
