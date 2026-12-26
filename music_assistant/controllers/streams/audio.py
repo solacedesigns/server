@@ -14,7 +14,15 @@ import os
 import time
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -202,15 +210,18 @@ from music_assistant.helpers.dsp import (
     convolution_ir_ids,
     filter_to_ffmpeg_params,
     has_subwoofer,
+    joined_chains_filter,
     lfe_limiter_filter,
     room_correction_params,
     speaker_delays,
+    speaker_distances,
     speaker_pick_filter,
 )
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
 from music_assistant.helpers.ffmpeg import (
     FFMpeg,
     add_input_fflag,
+    get_ffmpeg_layout_filter,
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
@@ -256,6 +267,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.room_correction.models import StoredProfile
     from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
     from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
+    from music_assistant.helpers.ffmpeg import FlowLayout
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
     from music_assistant.models.provider import Provider
@@ -732,7 +744,11 @@ class _IncomingFadePrefetcher:
     """
 
     def __init__(
-        self, audio: StreamsAudio, pcm_format: AudioFormat, session_id: str | None
+        self,
+        audio: StreamsAudio,
+        pcm_format: AudioFormat,
+        session_id: str | None,
+        flow_layout: FlowLayout | None = None,
     ) -> None:
         """
         Initialize the prefetcher for one flow stream.
@@ -740,10 +756,12 @@ class _IncomingFadePrefetcher:
         :param audio: Audio sub-controller used to open the incoming track's stream.
         :param pcm_format: Shared PCM format of the flow stream.
         :param session_id: Queue session that owns the flow stream.
+        :param flow_layout: The layout of a multi-channel player the flow stream is built in.
         """
         self._audio = audio
         self._pcm_format = pcm_format
         self._session_id = session_id
+        self._flow_layout = flow_layout
         self._queue_item_id: str | None = None
         self._streamdetails: StreamDetails | None = None
         self._seek_position = 0
@@ -830,6 +848,7 @@ class _IncomingFadePrefetcher:
             prepared_buffer=audio_buffer,
             read_ahead=self._read_ahead,
             lead_in=self._lead_in,
+            flow_layout=self._flow_layout,
         )
         self._task = asyncio.create_task(self._collect(self._stream, self._chunks))
         self._audio.logger.debug(
@@ -1462,6 +1481,7 @@ class StreamsAudio:
         source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
         slot_holder: AudioBuffer | None = None,
         channel_conform: bool = True,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Get audio stream for given media details as raw PCM.
@@ -1485,13 +1505,15 @@ class StreamsAudio:
             gets no audio: its source is not opened.
         :param channel_conform: Widen or fold the channel count before the filters.
             False when those filters already place the channels.
+        :param input_burst: Seconds a live AudioSource that needs pacing may run ahead of
+            playback speed.
         :raises ProviderStreamLimitError: If the provider has no free slot within the timeout.
         """
         media_args = (streamdetails, pcm_format, seek_position, filter_params, chunk_seconds)
         media_stream = (
             self._get_restarting_radio_media_stream(*media_args)
             if streamdetails.media_type == MediaType.RADIO
-            else self._get_media_stream(*media_args, slot_holder, channel_conform)
+            else self._get_media_stream(*media_args, slot_holder, channel_conform, input_burst)
         )
         # resolve the exact owning instance (even when flagged unavailable) so the
         # slot is charged to the account that issued the streamdetails
@@ -1640,6 +1662,7 @@ class StreamsAudio:
         queue_item_id: str | None = None,
         channels: Sequence[SpeakerChannel] | None = None,
         wire_channels: int | None = None,
+        player_channels: Collection[SpeakerChannel] | None = None,
         with_subwoofer: bool = False,
         stereo_source: bool = False,
         publish: bool = True,
@@ -1660,9 +1683,14 @@ class StreamsAudio:
         :param channels: The channels a speaker of the multi-channel player plays, in the
             order it is sent them, in place of the configured output channels. From a 5.1 or
             7.1 `input_format`, which holds the audio in the layout of that player, the plan
-            puts out those channels alone.
+            puts out those channels alone. A speaker on the LFE and other channels of such a
+            format gets on its LFE the plan of the subwoofer and on the others that of a
+            main speaker.
         :param wire_channels: The channel count a speaker on one channel is sent from a 5.1
             or 7.1 `input_format`, with its channel in each of them. None for one.
+        :param player_channels: Every channel that multi-channel player has a speaker for. Of
+            the speaker distances only those of its speakers count then. None for a player
+            that plays every channel of `input_format`.
         :param with_subwoofer: Whether the subwoofer of that multi-channel player plays along,
             which takes over the bass of this speaker.
         :param stereo_source: Whether a 5.1 or 7.1 `input_format` of that multi-channel player
@@ -1672,6 +1700,44 @@ class StreamsAudio:
         :param publish: False to keep the plan out of the playback details, for a plan that a
             stream has not taken yet.
         """
+        # what a speaker picks out of the 5.1 or 7.1 stream of its multi-channel player
+        picked = (
+            tuple(channels)
+            if channels is not None and input_format.channels in MULTI_CHANNEL_LAYOUTS
+            else None
+        )
+        if picked is not None and len(picked) > 1 and SpeakerChannel.LFE in picked:
+            # it plays what a main speaker and a subwoofer of their own play: both plans, so
+            # that every filter works per channel on what it does for those two
+            speaker_plan = partial(
+                self.get_player_output_plan,
+                protocol_id,
+                input_format,
+                output_format,
+                handoff_format=handoff_format,
+                session_id=session_id,
+                queue_item_id=queue_item_id,
+                player_channels=player_channels,
+                stereo_source=stereo_source,
+            )
+            mains = tuple(channel for channel in picked if channel != SpeakerChannel.LFE)
+            main_plan = speaker_plan(
+                shared_player_ids=shared_player_ids,
+                queue_id=queue_id,
+                channels=mains,
+                with_subwoofer=True,
+                publish=publish,
+            )
+            # a subwoofer plays along with the main speakers, which report for their player
+            subwoofer_plan = speaker_plan(channels=(SpeakerChannel.LFE,), publish=False)
+            joined = joined_chains_filter(
+                [
+                    (main_plan.filter_params, [picked.index(channel) for channel in mains]),
+                    (subwoofer_plan.filter_params, [picked.index(SpeakerChannel.LFE)]),
+                ],
+                len(picked),
+            )
+            return replace(main_plan, filter_params=[joined], dsp_param_count=0)
         filter_params: list[str | ComplexFilter] = []
         player = self.mass.players.get_output_protocol(protocol_id)
         destination_player_id = player.player.player_id if player and player.player else protocol_id
@@ -1688,12 +1754,6 @@ class StreamsAudio:
             dsp_config_id = protocol_id
             dsp = self._get_dsp_config(protocol_id)
         room_correction: StoredProfile | None = None
-        # what a speaker picks out of the 5.1 or 7.1 stream of its multi-channel player
-        picked = (
-            tuple(channels)
-            if channels is not None and input_format.channels in MULTI_CHANNEL_LAYOUTS
-            else None
-        )
         # of a stereo stream a speaker on one channel plays that channel, any other all of it
         channel = channels[0] if channels is not None and len(channels) == 1 else None
         splits_bass = channel == SpeakerChannel.LFE or with_subwoofer
@@ -1755,6 +1815,12 @@ class StreamsAudio:
                         filter_params.extend(loudness_params(loudness_bass))
                     continue
                 if isinstance(dsp_filter, SpeakerDistanceFilter):
+                    if player_channels is not None:
+                        # a distance stays stored for a speaker the player no longer has
+                        dsp_filter = replace(  # noqa: PLW2901
+                            dsp_filter,
+                            distances=speaker_distances(dsp_filter, player_channels),
+                        )
                     # reported apart from the filters, which older models fail to read with it
                     for name, samples in speaker_delays(dsp_filter, input_format).items():
                         speaker_delays_ms[AudioChannel(name)] = round(
@@ -2197,6 +2263,7 @@ class StreamsAudio:
         display_name: str | None = None,
         source_session: AudioSourceSession | None = None,
         stream_session_id: str | None = None,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Get the realtime PCM stream for a live AudioSource.
@@ -2222,6 +2289,7 @@ class StreamsAudio:
             analysis providers that may analyse the source follow while it streams.
         :param stream_session_id: Token of the stream request that claimed source_session
             for this stream; its analysis follows only that claim.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
         logger = self.logger.getChild("audio_source_stream")
         name = display_name or streamdetails.uri
@@ -2244,6 +2312,7 @@ class StreamsAudio:
                     streamdetails,
                     pcm_format,
                     source_session.player_id if source_session is not None else None,
+                    input_burst,
                 )
             ) as pcm:
                 async for chunk in pcm:
@@ -2292,6 +2361,7 @@ class StreamsAudio:
         read_ahead: ReadAhead | None = None,
         continues_play_from_start: bool = False,
         lead_in: FilterLeadIn | None = None,
+        flow_layout: FlowLayout | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -2321,6 +2391,9 @@ class StreamsAudio:
             its start, whose audio up to the seek position its consumer had from elsewhere.
         :param lead_in: For a stream that plays its items back to back: holds the end of the
             item that played right before this one, and takes the end of this one.
+        :param flow_layout: For an item of a continuous stream that is built in the layout of
+            a multi-channel player: the layout the item is brought into, in the channel
+            count ``pcm_format`` has.
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -2482,21 +2555,16 @@ class StreamsAudio:
             read_filters: list[str | ComplexFilter] = [*filter_params]
             channel_conform = True
             placement_lead_in: FilterLeadIn | None = None
-            if pcm_format.channels > 2 and (
-                stereo_source_filter := self._stereo_source_filter(
-                    self.mass.player_queues.player_id_for(queue_item.queue_id),
-                    # of the source: a wider one that its buffer holds folded to
-                    # stereo is no stereo source
-                    arriving_audio_format(streamdetails).channels,
-                    pcm_format.channels,
-                )
+            if layout_filter := self._layout_filter(
+                queue_item, audio_buffer, pcm_format.channels, flow_layout
             ):
-                # after the volume normalization of the item, in place of the widening onto
-                # the front pair, which FFmpeg would run ahead of every filter
-                read_filters.append(stereo_source_filter)
+                # after the volume normalization of the item, in place of the widening or
+                # the fold of its channels, which FFmpeg would run ahead of every filter
+                read_filters.append(layout_filter)
                 channel_conform = False
-                # the placement has a memory, so it starts on the audio that came before
-                # and leaves its end for the read after it
+            if isinstance(layout_filter, ComplexFilter):
+                # the placement of a stereo source has a memory, so it starts on the audio
+                # that came before and leaves its end for the read after it
                 placement_lead_in = (
                     lead_in if lead_in is not None else FilterLeadIn(get_stereo_source_lead_in)
                 )
@@ -3199,6 +3267,7 @@ class StreamsAudio:
         pcm_format: AudioFormat,
         session_id: str | None = None,
         consumer_connected: Callable[[], bool] | None = None,
+        flow_layout: FlowLayout | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get a flow stream of all tracks in the queue as raw PCM audio.
@@ -3213,6 +3282,8 @@ class StreamsAudio:
         :param consumer_connected: Reports whether the consumer of this stream is still
             connected; once it reports False, the stream ends before its next item and
             does not report the queue completed.
+        :param flow_layout: The layout of a multi-channel player to build the stream in:
+            every item is brought into it, in the channel count ``pcm_format`` has.
         """
         assert pcm_format.content_type.is_pcm()
         queue_track = None
@@ -3286,7 +3357,9 @@ class StreamsAudio:
             return pq_data.session_id != flow_session_id
 
         queue_exhausted = False
-        incoming_prefetcher = _IncomingFadePrefetcher(self, pcm_format, flow_session_id)
+        incoming_prefetcher = _IncomingFadePrefetcher(
+            self, pcm_format, flow_session_id, flow_layout
+        )
         # the end of the item that plays, for the item that plays right after it
         lead_in = FilterLeadIn(get_stereo_source_lead_in)
         # this stream's claim on the track it selected, which no other stream can take away
@@ -3541,6 +3614,7 @@ class StreamsAudio:
                         session_id=flow_session_id,
                         prepared_buffer=incoming_audio_buffer,
                         lead_in=lead_in,
+                        flow_layout=flow_layout,
                     )
                 else:
                     lead_in = incoming_prefetcher.lead_in_at_handover
@@ -3704,6 +3778,9 @@ class StreamsAudio:
                                 # (its buffer still holds what the mixer consumed)
                                 # rather than silently losing its body.
                                 await item_stream.aclose()
+                                # the track starts on silence again, and leaves its end
+                                # for the item behind it
+                                lead_in = FilterLeadIn(get_stereo_source_lead_in)
                                 fallback_stream = self.get_queue_item_stream(
                                     queue_track,
                                     pcm_format=pcm_format,
@@ -3711,6 +3788,8 @@ class StreamsAudio:
                                     playback_speed=track_playback_speed,
                                     raise_on_error=False,
                                     session_id=flow_session_id,
+                                    lead_in=lead_in,
+                                    flow_layout=flow_layout,
                                 )
                                 async with aclosing(fallback_stream):
                                     async for fallback_chunk in fallback_stream:
@@ -5354,6 +5433,7 @@ class StreamsAudio:
         chunk_seconds: float,
         audio_buffer: AudioBuffer | None = None,
         channel_conform: bool = True,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Stream one provider source as raw PCM.
@@ -5365,6 +5445,8 @@ class StreamsAudio:
         :param chunk_seconds: Size of each yielded chunk in seconds of audio.
         :param audio_buffer: The audio buffer this stream fills, which is told the length
             an earlier stream of the item measured, or the one its source reports.
+        :param input_burst: Seconds a live AudioSource that needs pacing may run ahead of
+            playback speed.
         """
         mass = self.mass
         logger = self.logger.getChild("media_stream")
@@ -5385,7 +5467,7 @@ class StreamsAudio:
 
         # work out audio source for these streamdetails
         audio_source, seek_position, extra_input_args = await self._resolve_media_stream_source(
-            streamdetails, seek_position, extra_input_args
+            streamdetails, seek_position, extra_input_args, input_burst
         )
 
         # hold what ffmpeg reads of a live source to playback speed: alone it paces a named
@@ -5398,7 +5480,7 @@ class StreamsAudio:
                 "-readrate",
                 "1",
                 "-readrate_initial_burst",
-                str(LIVE_SOURCE_INPUT_BURST),
+                str(input_burst),
             ]
 
         # skip a remote MP3's ID3 tag on every launch and handle seek support
@@ -6009,6 +6091,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         seek_position: int,
         extra_input_args: list[str],
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> tuple[str | AsyncGenerator[bytes], int, list[str]]:
         """
         Resolve the input consumed by ffmpeg for the given stream details.
@@ -6016,6 +6099,8 @@ class StreamsAudio:
         :param streamdetails: Details of the stream to fetch.
         :param seek_position: Requested seek offset in seconds.
         :param extra_input_args: Provider-supplied ffmpeg input arguments.
+        :param input_burst: Seconds a live AudioSource that needs pacing may run ahead of
+            playback speed.
         :return: The ffmpeg input, the remaining seek offset and the ffmpeg input arguments.
         """
         stream_type = streamdetails.stream_type
@@ -6024,6 +6109,7 @@ class StreamsAudio:
                 audio_source = self._open_audio_source_generator(
                     streamdetails,
                     seek_position=seek_position if streamdetails.can_seek else 0,
+                    input_burst=input_burst,
                 )
             else:
                 stream_prov = self._issuing_stream_provider(streamdetails)
@@ -6104,6 +6190,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
         player_id: str | None = None,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Yield PCM for an AudioSource, bypassing ffmpeg when formats match.
@@ -6112,12 +6199,15 @@ class StreamsAudio:
         :param pcm_format: Output PCM format the consumer wants.
         :param player_id: The player the source plays on, whose stereo sources setting
             places a stereo source in a 5.1 or 7.1 stream.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
         # deliberately the advertised format: an AudioSource provider states the
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
         if streamdetails.audio_format == pcm_format:
-            async with aclosing(self._open_audio_source_generator(streamdetails)) as pcm:
+            async with aclosing(
+                self._open_audio_source_generator(streamdetails, input_burst=input_burst)
+            ) as pcm:
                 async for chunk in pcm:
                     yield chunk
             return
@@ -6136,6 +6226,7 @@ class StreamsAudio:
                 filter_params=[stereo_source_filter] if stereo_source_filter else None,
                 chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
                 channel_conform=stereo_source_filter is None,
+                input_burst=input_burst,
             )
         ) as media_stream:
             async for chunk in media_stream:
@@ -6145,12 +6236,14 @@ class StreamsAudio:
         self,
         streamdetails: StreamDetails,
         seek_position: int = 0,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Open the raw PCM generator for an AudioSource, held to playback speed if it needs pacing.
 
         :param streamdetails: Details of the AudioSource to stream.
         :param seek_position: Requested seek offset in seconds.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
         arriving_format = arriving_audio_format(streamdetails)
         if streamdetails.stream_type == StreamType.CUSTOM:
@@ -6177,9 +6270,7 @@ class StreamsAudio:
         # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
         # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
         # backend) fills every buffer behind it with audio that a skip has to play out.
-        return realtime_pcm_pacer(
-            audio_source, arriving_format, initial_burst_s=LIVE_SOURCE_INPUT_BURST
-        )
+        return realtime_pcm_pacer(audio_source, arriving_format, initial_burst_s=input_burst)
 
     def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
         """
@@ -6213,6 +6304,42 @@ class StreamsAudio:
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
         return dsp
+
+    def _layout_filter(
+        self,
+        queue_item: QueueItem,
+        audio_buffer: AudioBuffer,
+        stream_channels: int,
+        flow_layout: FlowLayout | None,
+    ) -> str | ComplexFilter | None:
+        """
+        Return the filter that brings the audio of a queue item into the layout of its stream.
+
+        None when FFmpeg's own widening or fold of the channel count does that.
+
+        :param queue_item: The queue item, with its stream details resolved.
+        :param audio_buffer: The buffer its audio is read from.
+        :param stream_channels: Channel count of the stream.
+        :param flow_layout: The layout of a multi-channel player the stream is built in,
+            None for a stream that is in the layout its channel count names.
+        """
+        if flow_layout is None and stream_channels <= 2:
+            return None
+        assert queue_item.streamdetails is not None
+        # of the source: a wider one that its buffer holds folded to stereo is no stereo source
+        source_channels = arriving_audio_format(queue_item.streamdetails).channels
+        if flow_layout is None:
+            return self._stereo_source_filter(
+                self.mass.player_queues.player_id_for(queue_item.queue_id),
+                source_channels,
+                stream_channels,
+            )
+        return get_ffmpeg_layout_filter(
+            flow_layout.layout,
+            # the fold goes by the channels the buffer holds, not by those of the source
+            audio_buffer.pcm_format.channels,
+            flow_layout.stereo_sources if source_channels <= 2 else STEREO_SOURCES_FRONT_SPEAKERS,
+        )
 
     def _stereo_source_filter(
         self, player_id: str | None, input_channels: int, output_channels: int
