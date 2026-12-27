@@ -60,6 +60,7 @@ every scenario test once and that every test it names exists.
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
 - [A player's own queue as its source](#a-players-own-queue-as-its-source) (SOURCE)
 - [Moving music to another player](#moving-music-to-another-player) (MOVE)
+- [Songs of a Music Quiz](#songs-of-a-music-quiz) (QUIZ)
 
 ## A device appears
 
@@ -209,6 +210,30 @@ the queue still has that item at that position. A resume plays the item from the
 
 - End-to-end: **yes**. Stop the container of a playing virtual player, start it again, resume.
 - Proven by: `test_attach_detach.py::test_a_returning_device_resumes_where_its_queue_was`
+
+### AWAY-36 · A device that plays on while its provider is away keeps the track of its queue
+
+The Kitchen speaker plays its queue as one continuous stream through Home Assistant, which
+restarts. The speaker plays on, and is found again playing, without a position. The queue goes on
+at the track the speaker plays by then, not at the first track of the stream. A pause of the
+speaker, before the restart or after it, is not counted: the queue holds its position.
+
+- End-to-end: **no**: no virtual player plays on while its provider is away.
+- Proven by:
+  - `test_attach_detach.py::test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue`
+  - `test_attach_detach.py::test_a_pause_is_not_counted_for_a_device_that_returns_without_a_position`
+
+### AWAY-37 · The audio a device still fetches is kept while its provider reloads
+
+The Kitchen speaker fetches the stream of its queue. When its provider reloads, the audio of the
+queue is kept, so the track plays to its end, and so are the audio processing details the queue
+shows. When the provider loses the speaker, or reloads while the speaker fetches nothing, both are
+released at once.
+
+- End-to-end: **no**: no virtual player plays on while its provider is away.
+- Proven by:
+  - `test_attach_detach.py::test_audio_is_kept_only_for_a_device_that_still_fetches_it`
+  - `test_attach_detach.py::test_the_processing_details_of_a_queue_go_with_its_audio`
 
 ### AWAY-3 · A command to a player whose device is gone fails, except power on
 
@@ -3216,6 +3241,19 @@ Study's receiver gets that level and mute before the music starts.
   - `test_outputs.py::test_a_stopped_leader_takes_volume_on_its_own_protocol_while_it_keeps_its_group`
   - `test_outputs.py::test_a_member_plays_again_at_the_level_it_got_while_its_group_was_stopped`
 
+### VOLUME-10 · A live source on a group follows the group volume when one member changes
+
+Spotify Connect plays on a sync group of Kitchen at level 60 and Office at 50. Office is turned up
+to 80, by a command or on the speaker itself: the group volume becomes 80 and Spotify Connect is
+told so. Turned down to 40 instead, Office leaves the group volume at 60 and nothing is told. When
+the group is set to 30 and Office is slow to follow, the group is at 50 for a moment, but Spotify
+Connect is only told 30.
+
+- End-to-end: **possible with** a Spotify Connect session in the lab that syncs the app volume.
+- Proven by:
+  - `test_live_source_volume.py::test_a_live_source_is_told_the_group_volume_after_a_member_changed`
+  - `test_live_source_volume.py::test_a_live_source_is_not_told_a_level_in_between`
+
 ## A pause, a stop and the end of a queue
 
 A queue whose player plays its last item out is taken for ended 5 s later: it is parked on its
@@ -3463,6 +3501,7 @@ The Kitchen speaker is paused 5 s into a track of its queue and resumed: the use
 | comes on a speaker that is slow to start, and the pause timeout falls meanwhile | Clients see the player go from paused to playing, never idle in between, and the pause timeout no longer counts. |
 | is taken by the speaker, which never plays | The player is idle a pause timeout after the play. |
 | is followed by a pause before the speaker plays | The pause stops the speaker again: the player stays paused, and a play after that plays the track on from 5 s. |
+| comes while the speaker still fades the music out for the pause, as a Sendspin player does | The play waits until the fade has played out and the speaker stopped, then plays the track on from 5 s. |
 
 - End-to-end: **yes** for a play 5 s after the pause: the `elapsed_tracks_pause` check of the lab
   on its Sendspin player, which resumes 5 s after the pause; **possible with** a check of the lab
@@ -3473,6 +3512,7 @@ The Kitchen speaker is paused 5 s into a track of its queue and resumed: the use
   - `test_queue_paused_by_a_stop.py::test_a_resume_shortly_before_the_pause_timeout_plays_on`
   - `test_queue_paused_by_a_stop.py::test_a_resume_that_never_plays_leaves_its_player_idle`
   - `test_queue_paused_by_a_stop.py::test_a_pause_during_a_resume_stops_the_start_and_stays_paused`
+  - `test_queue_paused_by_a_stop.py::test_a_resume_during_the_fade_of_a_pause_waits_for_it_and_plays_on`
 
 ### PAUSE-18 · A queue paused on a player that can not pause keeps its position
 
@@ -3879,3 +3919,47 @@ music, and Bedroom keeps its own empty queue as its source.
 
 - End-to-end: **possible with** a user limited to one player of the lab.
 - Proven by: `tests/controllers/webserver/test_legacy_player_ids.py::test_queue_selected_as_source_by_a_legacy_id_needs_access_to_its_player`
+
+## Songs of a Music Quiz
+
+A Music Quiz plays its songs through the queue of the player it runs on. What a display shows must
+not give a song away.
+
+### QUIZ-1 · A song people have to guess is hidden on displays until its answer is shown
+
+A quiz without a name plays a song on Kitchen. The speaker and the clients get "Music Quiz" with
+the Music Assistant logo, without an artist or an album. The next song is queued behind it and goes
+to the speaker the same way. When the answer is shown, the player shows the title, artist, album
+and cover of the song, and the next one stays hidden.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz.
+- Proven by: `test_music_quiz_display.py::test_a_song_is_hidden_from_the_speaker_until_it_is_shown`
+
+### QUIZ-2 · The song of a Trivia answer shows what it is
+
+A Trivia question is answered and its song starts on Kitchen. It is part of the answer, so the
+speaker gets its own title and artist.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz and an AI
+  engine for its questions.
+- Proven by: `test_music_quiz_display.py::test_the_song_of_a_trivia_reveal_is_shown`
+
+### QUIZ-3 · The music of a Trivia game plays on under the questions
+
+Kitchen plays its own music when a Trivia game of two questions starts on it. A random song opens
+the game, hidden, as a later question may be about it. The song of the first answer starts when the
+answer is shown and plays on under the second question, until the second answer brings its own song.
+After the last answer the music stops and Kitchen has the queue of before the game back.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz and an AI
+  engine for its questions.
+- Proven by: `test_music_quiz_display.py::test_the_music_of_a_trivia_game_plays_on_under_the_questions`
+
+### QUIZ-4 · A slow speaker holds up no Trivia question
+
+Kitchen takes long to start a song. The questions of a Trivia game open without waiting for it. The
+song of the first answer starts when the second question is open already, and plays under that one;
+the song that opened the game never plays. A reset of the game stops the music.
+
+- End-to-end: **no**: a run can not make a speaker start late at the right moment.
+- Proven by: `test_music_quiz_display.py::test_a_trivia_song_that_starts_late_plays_under_the_next_question`

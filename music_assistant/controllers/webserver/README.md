@@ -77,7 +77,7 @@ and long-lived tokens, the 90-day cap of short-lived ones); the row adds the sli
 and revocation. Older non-JWT tokens are still accepted through their hash.
 
 **Security Features:**
-- Rate limiting on login attempts (progressive delays)
+- Rate limiting on login attempts and password changes (progressive delays)
 - Password hashing with PBKDF2-HMAC-SHA256 (100,000 iterations) and user- and server specific salts
 - Tokens signed with a random per-server secret
 - WebSocket disconnect on token revocation
@@ -176,6 +176,11 @@ Manages individual WebSocket connections:
   works on the users and the database of the authentication manager, which keeps the schema and
   the rules for usernames, email addresses and roles
 
+**Sign-in policy ([sign_in_policy.py](sign_in_policy.py)):**
+- `SignInPolicyManager`, which the authentication manager holds as `policy`: the two settings of
+  the sign-in policy, the rule for switching passwords off and what is in force right now (see
+  [The Sign-in Policy](#the-sign-in-policy))
+
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
@@ -225,6 +230,23 @@ Manages individual WebSocket connections:
 4. **Response**: Token and user info returned to frontend
 5. **Subsequent Requests**: Token included in Authorization header or WebSocket auth command
 
+A client that is not the web app opens the sign-in page of the server,
+`/login?return_url=<its callback>` ([login.html](../../helpers/resources/login.html)), which posts
+the `return_url` along with the credentials. Once these are verified, the address decides (see
+`is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)):
+
+- **Trusted**: the answer also holds `redirect_to`, the `return_url` with the token added as `code`
+- **Valid but not trusted**: the answer is `success` with `confirm_return_url: true`, and no token is
+  made. The page then asks the question of the redirect sign-in below
+  ([sign_in_consent_card.html](../../helpers/resources/sign_in_consent_card.html)). Continue posts
+  the credentials again with `return_url_confirmed: true`, which is answered as for a trusted
+  address. Cancel returns to the `return_url` with `error=access_denied` and `error_description`.
+  A page that can ask this is never shown in a frame
+- **Invalid**: the login is refused (HTTP 400) and no token is made
+
+Without a `return_url` no client waits for the sign-in, so `/login` sends the browser on to the web
+app with its query kept: the web app has its own sign-in page and reads a join code itself.
+
 ### Login Flow (Home Assistant OAuth)
 
 1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the
@@ -260,14 +282,19 @@ Manages individual WebSocket connections:
    code after step 3, see below), a short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
-7. **Client Handling**: The page asks for consent first when `return_url` is valid but not
-   trusted. Trusted are the same origin, localhost, a private network address, the configured
-   base URL and External URL, and the allowlisted Home Assistant and app URLs (see
+7. **Client Handling**: The page asks first when `return_url` is valid but not trusted, with the
+   question of the one-time code flow below (its step 2). Trusted are the same origin, localhost,
+   the configured base URL and External URL, and the allowlisted Home Assistant and app URLs (see
    `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
    A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
    `return_url` (`/` when none or an invalid one was given), where the client reads the token
    from the `code` parameter
+8. **Failure**: The callback answers with [error.html](../../helpers/resources/error.html), which
+   gives the reason and a way back: to the sign-in page (`/login`) with the same `return_url` when
+   the sign-in was started there (its `return_url` is then the callback of a client), else to the
+   `return_url`, or to the start page of the server when the sign-in is not known (any more) or
+   has no valid `return_url`
 
 ### Login Flow (redirect sign-in with a one-time code)
 
@@ -281,12 +308,17 @@ and trades it for its token. This works for every auth provider.
    with the sign-in under a one-time code (`AuthorizationCodeStore`). No user is looked up, created
    or linked and no token is made. The browser goes to the `return_url` with `code` and `state`
    added to its query: with a redirect when that URL is trusted, else from a page that names its
-   origin and asks first. A sign-in to link is only redirected to this server itself (the address
-   of the callback, the base URL or the External URL) or to the mobile app, and asks first for
-   any other address
+   origin and asks first
+   ([sign_in_consent.html](../../helpers/resources/sign_in_consent.html)). An address stops being
+   asked about once it is set as the External URL, which the page says for an address that setting
+   accepts. Cancel on that page returns to the `return_url` with `error=access_denied`,
+   `error_description` and `state`, and leaves the code to expire. The page is never shown in a
+   frame. A sign-in to link is only redirected to this server itself (the address of the callback,
+   the base URL or the External URL) or to the mobile app, and asks first for any other address
 3. **Failure**: When the identity provider returns an error or the sign-in can not be verified, a
    trusted `return_url` gets `error` (a translation key), `error_description` (the reason in
-   English) and `state` instead. For any other the callback answers with its error page
+   English) and `state` instead. For any other the callback answers with its error page,
+   whose button names the origin of the `return_url` and leads there without them
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)`. Any attempt that
    is not throttled uses the code up. An unknown or expired code, another state and a wrong
    verifier all fail with `sign_in_expired`. The provider then resolves the user of the identity,
@@ -297,27 +329,30 @@ The server adds its parameters to the query of the `return_url` as it was given,
 keeps `code`, `state` and `error` out of it. A client that sends no challenge gets the token as
 described above.
 
-### Login Flow (Home Assistant OAuth, remote app)
+### Login Flow (remote app)
 
 The remote app (app.music-assistant.io, or the mobile app over Remote Access) can sign in with
-Home Assistant without an External URL. The login token never travels in a URL on this path.
+Home Assistant or an identity provider without an External URL. The login token never travels in
+a URL on this path.
 
 1. **Initiate OAuth**: Over its Remote Access connection the client calls
    `auth/authorization_url` with `redirect_target: "app"`, a PKCE `code_challenge` and
    `code_challenge_method: "S256"`. This is only allowed when the connection really comes from the
    Remote Access gateway (it is the connection the gateway opened for the live session that its
    `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
-   `auth/providers`. For Home Assistant that is when it reports an external or Home Assistant
-   Cloud URL, or the configured `hass` URL is public: the user's browser must reach it
-2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` and the
-   Home Assistant `client_id` is `https://app.music-assistant.io`
-3. **Callback page**: HA redirects to that page, which hands `code` and `state` to the app window
-   or, for an `n.` state (a `musicassistant://` return URL), to the mobile app
+   `auth/providers`, because the user's browser must reach it from anywhere. For Home Assistant
+   that is when it reports an external or Home Assistant Cloud URL, or the configured `hass` URL
+   is public; for an OpenID Connect provider when its issuer is on a public address
+2. **Authorize**: The callback is `https://app.music-assistant.io/auth/callback/`. For Home
+   Assistant the `client_id` is `https://app.music-assistant.io`
+3. **Callback page**: The identity provider redirects to that page, which hands `code` and
+   `state` to the app window or, for an `n.` state (a `musicassistant://` return URL), to the
+   mobile app
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
    connection. The server takes the pending sign-in (single use), checks the verifier against the
-   challenge, exchanges the code with Home Assistant using its own PKCE verifier, resolves the
-   user like the regular flow (self-registration and disabled users included) and answers like
-   `auth/login`. Failed exchanges are throttled per connection
+   challenge, exchanges the code with the identity provider using its own PKCE verifier,
+   resolves the user like the regular flow (self-registration and disabled users included) and
+   answers like `auth/login`. Failed exchanges are throttled per connection
 
 A client that sends no challenge keeps the regular flow, including the External URL callback
 over Remote Access.
@@ -338,7 +373,7 @@ first of these that applies:
    already has another identity of the same issuer, the sign-in is refused with
    `login_email_linked_elsewhere` and the log names the user. An administrator is never linked by
    email address: the sign-in is refused with `login_admin_not_linked` until the administrator
-   linked it, which the test in the setup flow of a provider offers
+   linked it, in the profile of the web app or with the test in the setup flow of the provider
 3. **New user**: when the provider creates users (`AuthProvider.provisioning`), a user is created
    and linked. Its username is the one of the identity, else the part of the email address before
    the `@`, else `user`; a name that is taken gets `-2` to `-9`, then a random suffix. Its role is
@@ -365,17 +400,47 @@ take `email`, which needs the `users.manage` scope). It is returned with the use
 itself (`auth/me`) and to a caller with the `users.read` scope (`auth/user`, `auth/users`). Other
 members only get a `UserSummary`, which has no email address.
 
+**Users without a password.** A user has a password when it has a `builtin` row in
+`user_auth_providers`; `User.has_password` tells clients so, wherever a user is returned.
+`auth/user/create` without a `password` creates a user without that row, who signs in at an identity
+provider only:
+
+- It needs an email address (`email_or_password_required`): the first sign-in for which an identity
+  provider verified that address is linked to the user (step 2 above), later ones find the identity
+- An administrator, a guest and a service account are never found by their email address, so none
+  of them is created without a password (`role_requires_password`). A role change follows the same
+  rule: a user gets one of these roles only when it has a password or a linked identity whose auth
+  provider is loaded
+- The user can set a password later, and an administrator can set one for it (`auth/user/update`)
+
+`User.login_methods` lists the ways a user can sign in: `password`, then for each linked identity
+whose auth provider is loaded, by the same rule as the last way in below, the id a client starts
+the sign-in with (`AuthProvider.sign_in_method_id`, the `provider_id` in `auth/providers`). It is
+only filled by `auth/user` and `auth/users`.
+
+**Changing a password.** Users who have a password, administrators included, pass it as
+`current_password` when they change it for themselves with `auth/user/update`; without it or with a
+wrong one the change is refused (`current_password_required`, `current_password_incorrect`) and
+nothing else in the same call is changed. Wrong ones are throttled per user like failed logins are
+per username. A caller with the `users.manage` scope sets the password of another user without it.
+
 **Listing and unlinking.** `auth/user/identities` lists what a user signs in with next to a
 password: its rows in `user_identities` and its Home Assistant links in one shape
 (`UserIdentity`), without the subject and the claims. `auth/user/identity/unlink` removes one of
 them. Users do both for themselves; for another user listing needs the `users.read` scope and
 unlinking the `users.manage` scope.
 
-- Users can not unlink their own last way in: with no password and no other identity left, the
-  unlink is refused (`last_sign_in_method`). An identity or a Home Assistant account whose auth
-  provider is not loaded does not count as another one; in the Home Assistant add-on a Home
-  Assistant account always counts. An administrator can unlink the last one of another user.
-  The password itself is never unlinked this way
+- Users can not unlink their own last way in: with no other identity left and no password, or
+  one that [the sign-in policy](#the-sign-in-policy) switches off, the unlink is refused
+  (`last_sign_in_method`). The stored setting counts, also while it is not in force and
+  passwords work for every user. An identity or a Home Assistant account whose auth provider is
+  not loaded does not count as another one; in the Home Assistant add-on a Home Assistant
+  account always counts. An administrator can unlink the last one of another user. The password
+  itself is never unlinked this way
+- `auth/user/unlink_provider`, kept for older clients, removes every link of one provider type
+  of another user, the password (`builtin`) included. It refuses the own account
+  (`own_sign_in_unlink_refused`), so users change their own sign-ins and password by the rules
+  above
 - An identity that is not of the given user is refused as not found (`identity_not_found`), also
   when another user has it
 - Unlinking ends no session: that is for `auth/token/revoke` and for disabling the user
@@ -400,9 +465,43 @@ carries to the callback:
 - `test` is started by a setup flow (`AuthenticationManager.start_sign_in_test`), before its
   provider exists. The callback hands the verified identity to the flow that waits for it, or the
   reason the sign-in failed; nobody is signed in and nothing is stored. The flow ends the test
-  (`end_sign_in_test`) whatever came of it. A test returns to the address a sign-in over the same
-  connection returns to; over Ingress, which offers no redirect sign-in, to the one of a direct
+  (`end_sign_in_test`) whatever came of it. A test returns to the callback of the server, never to
+  the remote app: to the address a sign-in over the same connection returns to when it does not
+  ask for the app; over Ingress, which offers no redirect sign-in, to the one of a direct
   connection
+
+### The Sign-in Policy
+
+An administrator sets two things for the whole server:
+
+- **Password sign-in** (`password_login_enabled`, on by default): when it is off, only
+  administrators sign in with a password. The sign-in of any other user is refused with
+  `password_login_disabled`, after its password was verified
+- **The sign-in method that opens by itself** (`auto_launch_provider_id`, none by default): the
+  login page of a client starts it right away, where it can start that method; the server's own
+  `/login` page does not. It is the id a client starts the sign-in with, of a loaded auth
+  provider that signs in through the browser; choosing any other is refused
+  (`policy_auto_launch_invalid`). The setting is kept while its provider is not loaded:
+  `auth/policy` still returns it and a save can pass it unchanged, and the login page gets none
+  meanwhile
+
+Password sign-in can be switched off while at least one enabled administrator has a linked
+identity or Home Assistant account at an auth provider that is loaded, available and signs in
+through the browser. Otherwise that is refused (`policy_no_admin_identity`).
+
+The same rule decides what is in force. While password sign-in is switched off and the rule does
+not hold, because the provider is gone or the administrator was disabled or unlinked, passwords
+work for every user, and the log says so once. As soon as the rule holds again, they no longer do.
+The rule is evaluated when a sign-in or a client asks, not when a provider loads, so passwords
+also work during a start until the auth providers have loaded.
+
+The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
+and Ingress work as always, and a password can still be set and changed.
+
+`auth/policy` returns the stored policy and whether passwords can be switched off (`users.read`
+scope), `auth/policy/update` sets both values (`users.manage` scope), and a login page gets the
+sign-in methods with what is in force from `auth/signin_methods`, without a sign-in. The settings
+are two rows in the `settings` table; without them the defaults hold.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -706,7 +805,7 @@ Sendspin server directly is bound to nothing.
   few public commands marked `authenticated=False` (such as `auth/login`)
 - **Signed tokens**: HS256 JWTs signed with a random per-server secret, each backed by an `auth_tokens` row so it can be revoked
 - **Password hashing**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
-- **Rate limiting**: Progressive delays on failed login attempts
+- **Rate limiting**: Progressive delays on failed login attempts and on wrong current passwords
 - **Identity providers**: A user is found by the issuer and subject of an identity, or once by an
   email address the identity provider verified. Trusting `email_verified` means trusting the
   identity provider: one that lets its users set a verified address of their choice lets them
@@ -776,7 +875,8 @@ A sign-in that sends the browser elsewhere is a provider of type `auth` in
    `AuthenticationFailed` and handles a sign-in with the purpose `link` itself
 5. The provider is not registered anywhere: the authentication manager works with every loaded
    auth provider. It leaves one whose sign-in is unavailable out of `auth/providers`, but still
-   asks it to start or complete a sign-in, so the user gets its reason
+   asks it to start or complete a sign-in, so the user gets its reason. `auth/signin_methods`
+   lists it with that reason
 
 An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
 depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
@@ -903,6 +1003,7 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── identities.py                       # External identities of users and the user they sign in
+├── sign_in_policy.py                   # Who may use a password and which sign-in opens by itself
 ├── websocket_client.py                 # WebSocket client handler
 ├── sendspin_proxy.py                   # Authenticated WebSocket proxy to the Sendspin server
 ├── api_docs.py                         # API documentation generator

@@ -103,7 +103,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
-from music_assistant.helpers.player import get_active_queue_or_source
+from music_assistant.helpers.player import get_active_queue_or_source, get_shown_as
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
     MEDIA_IDENTITY_KEYS,
@@ -138,7 +138,9 @@ from .constants import (
     CONF_PAIRING_PIN,
     CONF_PAIRING_TOKEN,
     CONF_SENDSPIN_STATIC_DELAY,
+    CONF_SMOOTH_TRANSITIONS,
     CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_DELAY,
     CONF_SOURCE_INPUT_ACTION,
     CONF_SOURCE_INPUT_DECLINED,
     CONF_SOURCE_NAME,
@@ -154,6 +156,9 @@ from .constants import (
     PAIR_METHOD_PIN,
     PAIR_METHOD_TOKEN,
     SOURCE_AUTOSTART_OFF,
+    SOURCE_DELAY_HIGH,
+    SOURCE_DELAY_LOW,
+    SOURCE_DELAY_NORMAL,
     SOURCE_INPUT_DISMISS,
     SOURCE_INPUT_PAIR,
     TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
@@ -203,6 +208,14 @@ _OUTPUT_DELAY_COMMANDS = frozenset({PlayerCommand.SET_OUTPUT_DELAY, PlayerComman
 # A crossfade is mixed at one sample rate before it reaches a Sendspin client.
 _CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN = ConfigEntry.from_dict(
     {**CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.to_dict(), "hidden": True}
+)
+
+# A group follows the setting of the player whose session plays for it.
+CONF_ENTRY_SMOOTH_TRANSITIONS = ConfigEntry(
+    key=CONF_SMOOTH_TRANSITIONS,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=True,
+    required=False,
 )
 
 # Player types that can render a line-in, so groups and pairs stay selectable.
@@ -627,6 +640,17 @@ class SendspinBasePlayer(PlayerProtocol):
                         default_value=DEFAULT_SOURCE_NAME,
                     )
                 )
+            entries.append(
+                ConfigEntry(
+                    key=CONF_SOURCE_DELAY,
+                    type=ConfigEntryType.STRING,
+                    options=[
+                        ConfigValueOption(delay)
+                        for delay in (SOURCE_DELAY_LOW, SOURCE_DELAY_NORMAL, SOURCE_DELAY_HIGH)
+                    ],
+                    default_value=SOURCE_DELAY_NORMAL,
+                )
+            )
             entries.append(
                 ConfigEntry(
                     key=CONF_ALLOW_AUDIO_ANALYSIS,
@@ -1745,8 +1769,9 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Silence the player while what it plays is paused, ready for a play_media to play on.
 
-        The group stream ends as on a stop, while bridged players keep the connection to
-        their device for the resume.
+        The audio fades out first, where the players of the group can take that. The group
+        stream then ends as on a stop, while bridged players keep the connection to their
+        device for the resume.
         """
         self.logger.debug("Received HOLD command on player %s", self.display_name)
         await self._stop_playback(hold=True)
@@ -2411,6 +2436,7 @@ class SendspinPlayer(SendspinBasePlayer):
             quality_entry.hidden = isinstance(player_role, BridgePlayerRole)
             entries.append(quality_entry)
         entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
+        entries.append(CONF_ENTRY_SMOOTH_TRANSITIONS)
 
         if self.supports_static_delay:
             entries.append(
@@ -2714,7 +2740,8 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         End the group stream and the playback session.
 
-        :param hold: The stop stands in for a pause: bridges are told to hold instead of stop.
+        :param hold: The stop stands in for a pause: the audio fades out first, and bridges
+            are told to hold instead of stop.
         """
         # A new item scheduled for its first audio is not shown yet: the group stop below
         # freezes what is in effect (the previous item) and drops the scheduled one.
@@ -2739,6 +2766,12 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._last_beat_anchor_us = None
                 if (visualizer_role := self._visualizer_role) is not None:
                     visualizer_role.clear_beat_schedule()
+        if hold:
+            generation = self._play_generation
+            await self.playback_session.fade_out()
+            if generation != self._play_generation:
+                # the player moved to another group during the fade, which the stop would end
+                return
         # group.stop() snapshots the live position, which it can only do while the push
         # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
         # goes in finally so a failing group stop can't strand the session, and nothing
@@ -3407,6 +3440,8 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         if not queue_item or not queue_item.media_item or not is_track(queue_item.media_item):
             return None
+        if get_shown_as(queue_item):
+            return None
         album_mapping = queue_item.media_item.album
         if album_mapping is None:
             return None
@@ -3433,6 +3468,7 @@ class SendspinPlayer(SendspinBasePlayer):
             current_item is not None
             and current_item.media_item is not None
             and is_track(current_item.media_item)
+            and not get_shown_as(current_item)
         ):
             artists = current_item.media_item.artists
             if artists:
@@ -3511,7 +3547,12 @@ class SendspinPlayer(SendspinBasePlayer):
         """Build metadata for the current media item."""
         track_number: int | None = None
         year: int | None = None
-        if queue_item and queue_item.media_item and is_track(queue_item.media_item):
+        if (
+            queue_item
+            and queue_item.media_item
+            and is_track(queue_item.media_item)
+            and not get_shown_as(queue_item)
+        ):
             track = queue_item.media_item
             track_number = track.track_number or None
             if track.album is not None:

@@ -546,7 +546,8 @@ that is published, the controller ([state_updates.py](state_updates.py)):
 1. schedules the update of the queue of the player;
 2. runs its reactions: the palette of what it plays, the DSP of a leader whose members changed,
    membership cleanup and an external power off when availability, reachability or power changed,
-   the idle power off count, the volume limits, a check for a source takeover;
+   the idle power off count, the volume limits, telling a live source the new volume of its group,
+   a check for a source takeover;
 3. calls the internal subscribers (`subscribe_player_state_update`);
 4. emits the events;
 5. forwards the change to the related players: the members of a group or sync leader, the groups
@@ -575,8 +576,10 @@ The queue of a player lives as long as the player object. It is created and rest
 saved queue right after `PLAYER_ADDED`, so a subscriber of that event can not count on the queue
 yet; `QUEUE_ADDED` tells when it can. The id of the queue is known earlier: the player gets it
 before its first state is calculated. When the protocol that rendered the audio of the player is
-detached, the queue releases its audio and pending work and keeps its items and position. It goes
-with the player object, and its saved state when the player is removed (not when it is disabled).
+detached, the queue releases its audio and pending work and keeps its items and position. It keeps
+its audio as well when the provider unloads while the device still has a request open for the stream
+of the queue. The queue goes with the player object, and its saved state when the player is removed
+(not when it is disabled).
 
 ## Commands, Outputs, Volume and Power
 
@@ -638,6 +641,9 @@ the own protocol back in reach ends that; the own protocol's level counts again 
 The group volume of a group player or sync leader is set on its powered members together, keeping
 their balance. It has a lock purpose of its own, so it runs next to the volume commands of the
 members.
+
+A live source that plays on a group player, such as Spotify Connect, is told the group volume, also
+when that changed because of a single member, whether by a command or on the device itself.
 
 ### Power
 
