@@ -19,7 +19,6 @@ from music_assistant_models.audio_processing import (
     AudioQuality,
     AudioQueueProcessing,
 )
-from music_assistant_models.dsp import DSPState
 from music_assistant_models.enums import ContentType, CrossfadeMode, VolumeNormalizationMode
 
 from music_assistant.helpers.audio import get_bit_rate
@@ -240,6 +239,15 @@ class AudioProcessingManager:
         else:
             session.volume_normalization_mode = VolumeNormalizationMode.DISABLED
         self._publish_source(player_id, session)
+
+    def refresh_source(self, player_id: str) -> None:
+        """
+        Publish the audio details of a live AudioSource again, after its stream details changed.
+
+        :param player_id: Player that owns the source selection.
+        """
+        if (session := self._source_sessions.get(player_id)) is not None:
+            self._publish_source(player_id, session)
 
     def update_output(
         self,
@@ -900,11 +908,12 @@ def _is_bit_perfect(
     ):
         return False
     details = output.details
-    # an enabled DSP with no effective filters, no loudness and no room correction leaves
-    # samples untouched
-    dsp_alters_audio = details.dsp.state == DSPState.ENABLED and (
+    # the state does not count: a room correction and its limiter also play while the DSP is
+    # off, and an enabled DSP that plays none of these leaves samples untouched
+    dsp_alters_audio = (
         bool(details.dsp.filters)
         or details.dsp.loudness_bass_db is not None
+        or bool(details.dsp.speaker_delays_ms)
         or details.dsp.room_correction_name is not None
     )
     return not (dsp_alters_audio or details.source_channel is not None)

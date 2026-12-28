@@ -2356,6 +2356,20 @@ async def test_a_player_set_to_one_channel_is_sent_one(
     assert requirements.channels == 2
 
 
+@pytest.mark.parametrize("output_channels", ["5.1", "7.1"])
+async def test_a_player_set_to_5_1_or_7_1_is_sent_stereo(rig: _Rig, output_channels: str) -> None:
+    """A bridge plays two channels, so a 5.1 or 7.1 choice gives a stereo stream, not mono."""
+    rig.output_channels = output_channels
+    await rig.bridge.start()
+
+    session = await rig.start_stream()
+
+    assert session.audio_format.channels == 2
+    assert rig.client.play_url.await_args.kwargs["mime_type"] == (
+        "audio/pcm;rate=44100;bitrate=16;channels=2"
+    )
+
+
 @pytest.mark.parametrize(
     ("content_type", "bit_depth", "frame_size"),
     [
@@ -5700,6 +5714,32 @@ async def test_the_return_waits_for_the_sendspin_protocol_of_the_bridge(rig: _Ri
     # on the third attempt, the first one that found the protocol attached
     assert rig.mass.players.get_protocol.call_count == 3
     assert rig.bridge._rejoined
+
+
+async def test_a_group_player_knows_of_the_pending_return_to_it(rig: _Rig) -> None:
+    """Until it is back, the bridge is about to return to the group player of its group only."""
+    rig.manager._bridges[PLAYER_ID] = rig.bridge
+    rig.bridge._sendspin_client = client = _grouped_client()
+    rig.bridge._bridge_client_id = CLIENT_ID
+    group = client.group
+    group.clients = [MagicMock(client_id="gone"), MagicMock(client_id="leader")]
+    protocols = {
+        "leader": MagicMock(player=MagicMock(active_group="group_player")),
+        CLIENT_ID: MagicMock(player=MagicMock(active_group=None)),
+    }
+    rig.mass.players.get_protocol.side_effect = protocols.get
+    await client.quiesce_to_solo_stopped()
+    assert not rig.manager.returns_to_group(PLAYER_ID, "group_player")
+
+    with patch(f"{MODULE}.RECONNECT_REJOIN_DELAYS", (0,)):
+        rig.bridge.return_to_group(group)
+        assert rig.manager.returns_to_group(PLAYER_ID, "group_player")
+        assert not rig.manager.returns_to_group(PLAYER_ID, "other_group_player")
+        assert not rig.manager.returns_to_group("other_player", "group_player")
+        await _settle()
+
+    group.add_client.assert_awaited_once_with(client)
+    assert not rig.manager.returns_to_group(PLAYER_ID, "group_player")
 
 
 async def test_a_stream_start_cancels_a_pending_return(rig: _Rig) -> None:

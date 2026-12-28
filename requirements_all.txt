@@ -13,8 +13,8 @@ aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel==2026.12.20
 aiomusiccast==0.16.0
-aiosendspin[server]==14.0.0
-aioslimproto==3.7.0
+aiosendspin[server]==14.0.2
+aioslimproto==3.7.2
 aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1
@@ -36,6 +36,7 @@ deezer-python-gql==0.25.1
 defusedxml==0.7.1
 deno==2.9.6
 duration-parser==1.0.1
+fido2==2.3.0
 getmac==0.9.6
 gql[all]==4.4.0
 hass-client==1.4.1
@@ -53,8 +54,8 @@ mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.411/music_assistant_frontend-2.17.411-py3-none-any.whl#sha256=e2c572b0689a5dd144c25ebb8700045647ca3b78e9ab5ff7b07ea35f33d23196
-music-assistant-models==1.1.272
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.421/music_assistant_frontend-2.17.421-py3-none-any.whl#sha256=aba090d486cf3e39d89d524565af1b3b9b8073eab39f0820ed79a1756b5ba0bb
+music-assistant-models==1.1.280
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
@@ -88,6 +89,7 @@ pywiim==2.3.0
 PyYAML==6.0.5
 qqmusic-api-python==0.9.1
 radios==0.3.2
+rapidfuzz==4.0.1
 rokuecp==0.19.5
 scipy==1.18.1
 segno==1.6.6
@@ -116,4 +118,3 @@ yappi @ git+https://github.com/sumerc/yappi@d6593ea0bce0a13c65bd44511c3cee858b59
 yoto-api==4.6.1
 ytmusicapi==1.12.3
 zeroconf==0.151.5
-zvuk-music[async]==0.6.6

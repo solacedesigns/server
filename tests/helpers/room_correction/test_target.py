@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import scipy.signal as sig
 
+from music_assistant.helpers.dsp import biquad_coefficients
 from music_assistant.helpers.room_correction.fir import design_fir
 from music_assistant.helpers.room_correction.models import (
     FREQ_HZ,
@@ -17,8 +19,10 @@ from music_assistant.helpers.room_correction.peq import (
 from music_assistant.helpers.room_correction.target import (
     DIP_LIFT_BOOST_DB,
     LOW_BOOST_DB,
+    BiquadKind,
     Correction,
     TargetCurve,
+    bass_limit_hz,
     biquad_db,
     desired_corrections,
     sound_target,
@@ -76,12 +80,86 @@ def test_low_limit_follows_the_speakers_roll_off(roll_off_hz: float) -> None:
     assert correction.corrected_range_hz[0] == pytest.approx(roll_off_hz * 2**-0.25, rel=0.08)
 
 
+@pytest.mark.parametrize("range_hi_hz", [8000.0, 16000.0, 20000.0])
+@pytest.mark.parametrize("roll_off_hz", [60.0, 150.0, 500.0])
+def test_treble_a_phone_reads_too_loud_is_not_taken_for_the_low_limit(
+    roll_off_hz: float, range_hi_hz: float
+) -> None:
+    """A phone that reads the treble 18 dB too loud leaves the limit at the speaker's roll-off."""
+    treble = np.interp(np.log2(FREQ_HZ), np.log2([4000, 8000]), [0, 18])
+    roll_off = np.clip(np.log2(FREQ_HZ / roll_off_hz) * 24, -40, 0)
+    channel = RoomChannel(roll_off + treble, np.ones(len(FREQ_HZ)), 0.0, 0.0)
+    room = RoomResult(FREQ_HZ, {"A": channel}, [0], [])
+
+    correction = desired_corrections(room, TargetCurve(), range_hi_hz)["A"]
+
+    assert correction.low_limit_found
+    assert correction.corrected_range_hz[0] == pytest.approx(roll_off_hz * 2**-0.25, rel=0.08)
+
+
+def test_a_speaker_without_treble_that_is_down_at_1_khz_is_not_read_as_playing_bass() -> None:
+    """A roll-off found below 2 kHz counts even when the whole range does not show it."""
+    mag_db = np.select([FREQ_HZ < 1200, FREQ_HZ < 2000], [-10.0, 0.0], -14.0)
+
+    correction = _correction(mag_db, np.ones(len(FREQ_HZ)), TargetCurve())
+
+    assert correction.low_limit_found
+    assert correction.corrected_range_hz[0] >= 1000.0
+
+
 def test_a_response_without_a_roll_off_says_that_no_low_limit_was_found() -> None:
     """A speaker that plays down to the lowest frequency is corrected from 25 Hz, and says so."""
     correction = _correction(np.zeros(len(FREQ_HZ)), np.ones(len(FREQ_HZ)), TargetCurve())
 
     assert not correction.low_limit_found
     assert correction.corrected_range_hz[0] == 25.0
+
+
+def _speakers(*roll_offs_hz: float | None) -> RoomResult:
+    """Return a room of speakers that roll off below these frequencies, None for no roll-off."""
+    return RoomResult(
+        FREQ_HZ,
+        {
+            f"speaker {index}": RoomChannel(
+                np.zeros(len(FREQ_HZ))
+                if roll_off is None
+                else np.clip(np.log2(FREQ_HZ / roll_off) * 24, -30, 0),
+                np.ones(len(FREQ_HZ)),
+                0.0,
+                0.0,
+            )
+            for index, roll_off in enumerate(roll_offs_hz)
+        },
+        [0],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    ("roll_offs_hz", "limit_hz"),
+    [((60.0,), 50.0), ((150.0,), 126.0), ((600.0, 600.0), 505.0), ((150.0, 60.0), 50.0)],
+)
+def test_bass_limit_is_that_of_the_deepest_speaker(
+    roll_offs_hz: tuple[float, ...], limit_hz: float
+) -> None:
+    """The bass ends where the speaker that plays deepest is 6 dB down."""
+    assert bass_limit_hz(_speakers(*roll_offs_hz)) == pytest.approx(limit_hz, rel=0.08)
+
+
+def test_a_speaker_without_a_roll_off_plays_down_to_the_lowest_frequency() -> None:
+    """One speaker of a pair whose bass has no end keeps the limit of the pair at the bottom."""
+    assert bass_limit_hz(_speakers(150.0, None)) == 25.0
+
+
+def test_bass_limit_ignores_the_treble_a_phone_reads_too_loud() -> None:
+    """A phone that lifts 8 kHz by 18 dB does not make a bookshelf speaker look like a tiny one."""
+    room = _speakers(60.0)
+    lift_db = [0, 2.3, 2.3, 4.5, 9, 18.5]
+    lift = np.interp(np.log2(FREQ_HZ), np.log2([1600, 2000, 4000, 5000, 6300, 8000]), lift_db)
+    for channel in room.channels.values():
+        channel.mag_db = channel.mag_db + lift
+
+    assert bass_limit_hz(room) == pytest.approx(50.0, rel=0.08)
 
 
 @pytest.mark.parametrize(
@@ -349,3 +427,14 @@ def test_dip_lift_lifts_nothing_where_the_speaker_processes_its_own_bass() -> No
     corr = desired_corrections(room, sound_target("reference"), 8000.0, dip_lift=True)["A"]
 
     assert corr.desired_db[FREQ_HZ < 300].max() <= 0.0
+
+
+@pytest.mark.parametrize("kind", ["peak", "low_shelf", "high_shelf"])
+def test_the_design_sees_a_band_as_the_dsp_chain_plays_it(kind: BiquadKind) -> None:
+    """`biquad_db` follows the coefficients the DSP chain plays a band with."""
+    b, den = biquad_coefficients(kind, 80.0, -9.0, 4.0, FS)
+    _, response = sig.freqz(b, den, worN=FREQ_HZ, fs=FS)
+
+    np.testing.assert_allclose(
+        biquad_db(kind, 80.0, -9.0, 4.0, FREQ_HZ, FS), 20 * np.log10(np.abs(response)), atol=1e-6
+    )

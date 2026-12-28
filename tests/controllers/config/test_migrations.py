@@ -17,6 +17,8 @@ from music_assistant.constants import (
     CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
@@ -49,6 +51,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_dynamic_volume_normalization_to_automatic,
     _migrate_emby_album_artists_heal,
     _migrate_flow_mode_to_playback_method,
+    _migrate_library_sync_schedule,
     _migrate_local_files_album_artist,
     _migrate_local_files_file_names,
     _migrate_local_files_folder_names,
@@ -62,6 +65,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_remove_retired_builtin_providers,
     _migrate_sendspin_format_to_playback_quality,
     _migrate_smart_fades_below_recommended,
+    _migrate_sonos_zones,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
     migrate,
@@ -2084,6 +2088,78 @@ def test_migrate_emby_album_artists_heal_survives_malformed_config() -> None:
     assert data["providers"]["emby--a"]["values"] == "broken"
 
 
+async def test_migrate_library_sync_schedule_marks_each_music_provider() -> None:
+    """Each music provider instance gets the sync schedule marker, once."""
+    data: dict[str, Any] = {
+        "providers": {
+            "spotify--s": {"type": "music", "domain": "spotify", "values": {"sync": True}},
+            "plex--p": {"type": "music", "domain": "plex"},
+            "sonos": {"type": "player", "domain": "sonos", "values": {}},
+        }
+    }
+    providers = data["providers"]
+
+    assert await migrate(data) is True
+    assert providers["spotify--s"]["values"] == {
+        "sync": True,
+        CONF_LIBRARY_SYNC_SCHEDULE_PENDING: True,
+    }
+    assert providers["plex--p"]["values"] == {CONF_LIBRARY_SYNC_SCHEDULE_PENDING: True}
+    assert providers["sonos"]["values"] == {}
+    assert data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] is True
+
+    # a marker the music controller cleared must not come back
+    del providers["spotify--s"]["values"][CONF_LIBRARY_SYNC_SCHEDULE_PENDING]
+    assert _migrate_library_sync_schedule(data) is False
+    assert CONF_LIBRARY_SYNC_SCHEDULE_PENDING not in providers["spotify--s"]["values"]
+
+
+async def test_migrate_library_sync_schedule_leaves_apple_music_to_its_own_move() -> None:
+    """A 12 hour schedule picked after the Apple Music move is not marked to move again."""
+    data: dict[str, Any] = {
+        CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": {"apple_music--a": {"type": "music", "domain": "apple_music", "values": {}}},
+        "core": {
+            "tasks": {"scheduled_task_states": {"music_sync_apple_music--a_track": _sync_state(12)}}
+        },
+    }
+    expected = deepcopy(data["providers"])
+
+    assert await migrate(data) is True
+    assert data["providers"] == expected
+    assert data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] is True
+    states = data["core"]["tasks"]["scheduled_task_states"]
+    assert states["music_sync_apple_music--a_track"]["schedule"]["every"] == 12
+
+
+def test_migrate_library_sync_schedule_claims_the_marker_without_music_providers() -> None:
+    """Without a music provider only the marker is stored, so one added later is never marked."""
+    data: dict[str, Any] = {"providers": {"sonos": {"type": "player", "domain": "sonos"}}}
+    expected = deepcopy(data["providers"])
+
+    assert _migrate_library_sync_schedule(data) is True
+    assert data["providers"] == expected
+    assert data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] is True
+
+    data["providers"]["spotify--s"] = {"type": "music", "domain": "spotify", "values": {}}
+    assert _migrate_library_sync_schedule(data) is False
+    assert data["providers"]["spotify--s"]["values"] == {}
+
+
+def test_migrate_library_sync_schedule_tolerates_malformed_data() -> None:
+    """Missing or malformed provider configs are left as they are, and the marker is claimed."""
+    cases: list[dict[str, Any]] = [
+        {},
+        {"providers": "broken"},
+        {"providers": {"x": None, "y": {"type": "music", "domain": "spotify", "values": ["a"]}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_library_sync_schedule(data) is True
+        assert data.pop(CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED) is True
+        assert data == before
+
+
 async def test_migrate_nicovideo_drop_mail_login_removes_credentials() -> None:
     """The mail, password and MFA code are removed, the user_session and other values kept."""
     data: dict[str, Any] = {
@@ -2670,6 +2746,7 @@ async def test_migrate_removes_the_retired_builtin_provider_configs() -> None:
     data: dict[str, Any] = {
         CONF_PLAYER_SPLIT_SESSION_ONLY: True,
         CONF_PLAYER_SPLIT_TREE: True,
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
         "providers": {
             "builtin_player": {"domain": "builtin_player", "type": "player", "values": {}},
             "universal_player": {"domain": "universal_player", "type": "player", "values": {}},
@@ -2767,6 +2844,70 @@ def test_migrate_stereo_pair_player_type_survives_malformed_players() -> None:
         before = deepcopy(data)
         assert _migrate_stereo_pair_player_type(data) is False
         assert data == before
+
+
+def test_migrate_sonos_zones_stores_the_zone_of_the_uuid() -> None:
+    """A stored Sonos speaker without a zone gets that of its UUID; other protocols stay."""
+    speaker_id = "RINCON_00112233445501400"
+    zone_id = "RINCON_00112233445501500"
+    s1_id = "RINCON_66778899AABB01400"
+    data: dict[str, Any] = {
+        "providers": {"sonos--1": {"domain": "sonos"}},
+        "player_protocols": {
+            speaker_id: {
+                "provider": "sonos--1",
+                "values": {"identifiers": [["uuid", speaker_id]]},
+            },
+            zone_id: {"provider": "sonos--1", "values": {}},
+            s1_id: {"provider": "sonos_s1--1"},
+            "RINCON_00112233445501600": {
+                "provider": "sonos--1",
+                "values": {"identifiers": [["zone", "RINCON_00112233445501600"]]},
+            },
+            f"uuid:{speaker_id}_MR": {"provider": "dlna--1", "values": {}},
+        },
+    }
+
+    assert _migrate_sonos_zones(data) is True
+    assert {
+        protocol_id: (record.get("values") or {}).get("identifiers")
+        for protocol_id, record in data["player_protocols"].items()
+    } == {
+        speaker_id: [["uuid", speaker_id], ["zone", "main"]],
+        zone_id: [["zone", zone_id]],
+        s1_id: [["zone", "main"]],
+        "RINCON_00112233445501600": [["zone", "RINCON_00112233445501600"]],
+        f"uuid:{speaker_id}_MR": None,
+    }
+
+    assert _migrate_sonos_zones(data) is False
+
+
+def test_migrate_sonos_zones_survives_malformed_protocols() -> None:
+    """Malformed protocol records are skipped or filled in without raising."""
+    speaker_id = "RINCON_00112233445501400"
+    cases: list[dict[str, Any]] = [
+        {},
+        {"player_protocols": "broken"},
+        {"player_protocols": {speaker_id: "broken", "other": {"provider": "sonos"}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_sonos_zones(data) is False
+        assert data == before
+
+    for values in (None, "broken", {"identifiers": "broken"}):
+        data = {"player_protocols": {speaker_id: {"provider": "sonos", "values": values}}}
+        assert _migrate_sonos_zones(data) is True
+        assert data["player_protocols"][speaker_id]["values"] == {"identifiers": [["zone", "main"]]}
+    half_written: list[Any] = ["uuid", [], None]
+    data = {
+        "player_protocols": {
+            speaker_id: {"provider": "sonos", "values": {"identifiers": half_written}}
+        }
+    }
+    assert _migrate_sonos_zones(data) is True
+    assert half_written == ["uuid", [], None, ["zone", "main"]]
 
 
 def _ai_engines_data() -> dict[str, Any]:
@@ -3214,7 +3355,10 @@ async def test_migrate_turns_smart_fades_off_below_the_recommended_hardware(
 ) -> None:
     """An enabled Smart Fades is switched off on a host below its recommended hardware."""
     check = _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers(enabled=enabled)}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(enabled=enabled),
+    }
     expected = deepcopy(data["providers"])
     expected["smart_fades"]["enabled"] = False
 
@@ -3235,7 +3379,10 @@ async def test_migrate_keeps_smart_fades_on_the_recommended_hardware(
 ) -> None:
     """Smart Fades stays on when the host meets its recommended hardware."""
     _patch_recommended_hardware(monkeypatch, meets=True)
-    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(),
+    }
     expected = deepcopy(data["providers"])
 
     with caplog.at_level(logging.WARNING):
@@ -3251,7 +3398,10 @@ async def test_migrate_keeps_smart_fades_turned_on_again_after_the_migration(
 ) -> None:
     """Smart Fades turned on again by hand after the migration ran stays on."""
     check = _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(),
+    }
     smart_fades = data["providers"]["smart_fades"]
 
     await migrate(data)
@@ -3269,7 +3419,10 @@ async def test_migrate_leaves_a_disabled_smart_fades_off(
 ) -> None:
     """A Smart Fades that is off already stays off, without a warning."""
     _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers(enabled=False)}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(enabled=False),
+    }
     expected = deepcopy(data["providers"])
 
     with caplog.at_level(logging.WARNING):
@@ -3285,7 +3438,10 @@ async def test_migrate_smart_fades_below_recommended_claims_the_marker_without_s
 ) -> None:
     """Without a Smart Fades config only the marker is stored."""
     _patch_recommended_hardware(monkeypatch, meets=False)
-    data: dict[str, Any] = {"providers": _smart_fades_providers()}
+    data: dict[str, Any] = {
+        CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
+        "providers": _smart_fades_providers(),
+    }
     del data["providers"]["smart_fades"]
     expected = deepcopy(data["providers"])
 

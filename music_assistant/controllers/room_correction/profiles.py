@@ -28,9 +28,7 @@ from .constants import (
 from .models import StoredProfile
 
 if TYPE_CHECKING:
-    from mashumaro import DataClassDictMixin
-
-    from .models import ProfileDetails
+    from .models import ProfileDetails, StoredRoom
 
 PROFILE_ID_RE: Final = re.compile(r"[0-9a-f]{16}")
 # afir takes one impulse response per channel, one for every channel, or four true stereo paths
@@ -49,7 +47,7 @@ class ProfileStore:
         """
         self.profiles_dir = profiles_dir
         self._index: dict[str, StoredProfile] = {}
-        # keeps a rename from writing a folder a delete is removing
+        # keeps a rename or an update from writing a folder a delete is removing
         self._files_lock = asyncio.Lock()
 
     async def load(self) -> dict[str, str]:
@@ -65,6 +63,18 @@ class ProfileStore:
         """Return a profile, None when there is no such profile."""
         return self._index.get(profile_id) if profile_id else None
 
+    def session_ids(self) -> set[str]:
+        """Return the measurements the profiles were saved from."""
+        return {profile.session_id for profile in self._index.values()}
+
+    def session_player_ids(self, session_id: str) -> set[str]:
+        """Return the players of the profiles saved from a measurement."""
+        return {
+            profile.player_id
+            for profile in self._index.values()
+            if profile.session_id == session_id
+        }
+
     def player_profiles(self, player_id: str) -> list[StoredProfile]:
         """Return the profiles of a player, newest first."""
         return sorted(
@@ -75,7 +85,13 @@ class ProfileStore:
 
     def correction_path(self, profile_id: str) -> str:
         """Return the file that holds the correction taps of a profile."""
-        return os.path.join(self._profile_dir(profile_id), CORRECTION_FILENAME)
+        profile = self._index.get(profile_id)
+        name = _correction_filename(profile) if profile else CORRECTION_FILENAME
+        return os.path.join(self._profile_dir(profile_id), name)
+
+    def room_path(self, profile_id: str) -> str:
+        """Return the file that holds the room a profile can be designed again from."""
+        return os.path.join(self._profile_dir(profile_id), ROOM_FILENAME)
 
     async def add(
         self,
@@ -83,7 +99,7 @@ class ProfileStore:
         name: str,
         details: ProfileDetails,
         correction: bytes,
-        room: DataClassDictMixin | None = None,
+        room: StoredRoom | None = None,
     ) -> StoredProfile:
         """
         Store a new profile and return it.
@@ -113,6 +129,49 @@ class ProfileStore:
         self._index[profile_id] = profile
         return profile
 
+    async def update(
+        self,
+        profile_id: str,
+        details: ProfileDetails,
+        correction: bytes,
+        room: StoredRoom,
+        name: str | None = None,
+    ) -> StoredProfile:
+        """
+        Replace what a profile plays and return it.
+
+        :param profile_id: The profile to change.
+        :param details: What the profile describes now.
+        :param correction: The correction taps as WAV file contents.
+        :param room: What the profile can be designed again from.
+        :param name: A new name, None to keep the name.
+        :raises KeyError: When the profile is deleted, also while it is written.
+        """
+        async with self._files_lock:
+            profile = self._index[profile_id]
+            # new taps get a new file, so a stream that plays the profile tells them apart
+            revision = profile.correction.revision + 1
+            details = replace(details, correction=replace(details.correction, revision=revision))
+            if name is None:
+                name = profile.name
+            else:
+                name = self._unique_name(profile.player_id, name, profile.created_at, profile_id)
+            await asyncio.to_thread(
+                _write_profile,
+                self._profile_dir(profile_id),
+                replace(profile, **vars(details), name=name),
+                correction,
+                room,
+            )
+            # a delete that came in while writing removes the folder once the lock is free
+            if profile_id not in self._index:
+                raise KeyError(profile_id)
+            # a merge that came in while writing writes the player it moved the profile to
+            updated = self._index[profile_id] = replace(
+                self._index[profile_id], **vars(details), name=name
+            )
+        return updated
+
     async def rename(self, profile_id: str, name: str) -> StoredProfile:
         """
         Rename a profile, adding the date when its player has another profile of that name.
@@ -125,7 +184,7 @@ class ProfileStore:
             profile = self._index[profile_id]
             name = self._unique_name(profile.player_id, name, profile.created_at, profile_id)
             await asyncio.to_thread(
-                _write_json, self._profile_path(profile_id), replace(profile, name=name).to_dict()
+                write_json, self._profile_path(profile_id), replace(profile, name=name).to_dict()
             )
             # a delete that came in while writing removes the folder once the lock is free
             if profile_id not in self._index:
@@ -153,7 +212,7 @@ class ProfileStore:
         async with self._files_lock:
             if (profile := self._index.get(profile_id)) is not None:
                 await asyncio.to_thread(
-                    _write_json, self._profile_path(profile_id), profile.to_dict()
+                    write_json, self._profile_path(profile_id), profile.to_dict()
                 )
 
     async def delete_files(self, profile_ids: list[str]) -> dict[str, str]:
@@ -162,7 +221,7 @@ class ProfileStore:
         async with self._files_lock:
             for profile_id in profile_ids:
                 try:
-                    await asyncio.to_thread(_delete_folder, self._profile_dir(profile_id))
+                    await asyncio.to_thread(delete_folder, self._profile_dir(profile_id))
                 except OSError as err:
                     failed[profile_id] = str(err)
         return failed
@@ -218,7 +277,13 @@ def equalizer_apo(profile: StoredProfile) -> str | None:
     return "\n".join(lines) + "\n"
 
 
-def _delete_folder(folder: str) -> None:
+def write_json(path: str, data: dict[str, Any]) -> None:
+    """Write JSON to a file through a temporary file, so a reader never sees half of it (blocking)."""
+    Path(f"{path}.tmp").write_text(json_dumps(data), encoding="utf-8")
+    Path(f"{path}.tmp").replace(path)
+
+
+def delete_folder(folder: str) -> None:
     """
     Remove a folder with all of its contents that can be removed (blocking).
 
@@ -276,14 +341,15 @@ def _read_profile(folder: Path) -> StoredProfile:
     correction = profile.correction
     if correction.channels not in CORRECTION_CHANNELS:
         raise ValueError(f"{PROFILE_FILENAME} has taps of {correction.channels} channels")
-    if not (folder / CORRECTION_FILENAME).is_file():
+    taps_path = folder / _correction_filename(profile)
+    if not taps_path.is_file():
         raise ValueError(f"{CORRECTION_FILENAME} is missing")
     import numpy as np  # noqa: PLC0415
     import soundfile  # noqa: PLC0415
 
     # afir puts out no audio for taps it cannot read, that hold no frame or that are too long
     try:
-        taps = soundfile.info(folder / CORRECTION_FILENAME)
+        taps = soundfile.info(taps_path)
     except soundfile.LibsndfileError as err:
         raise ValueError(f"{CORRECTION_FILENAME} is no readable audio") from err
     if not taps.frames:
@@ -294,7 +360,7 @@ def _read_profile(folder: Path) -> StoredProfile:
         raise ValueError(f"{CORRECTION_FILENAME} is longer than {CORRECTION_MAX_S:.0f} s")
     try:
         # a file whose header reads can still break off in its audio
-        samples, _ = soundfile.read(folder / CORRECTION_FILENAME, dtype="float32")
+        samples, _ = soundfile.read(taps_path, dtype="float32")
     except soundfile.LibsndfileError as err:
         raise ValueError(f"{CORRECTION_FILENAME} is no readable audio") from err
     if not np.isfinite(samples).all():
@@ -305,19 +371,29 @@ def _read_profile(folder: Path) -> StoredProfile:
 
 
 def _write_profile(
-    profile_dir: str, profile: StoredProfile, correction: bytes, room: DataClassDictMixin | None
+    profile_dir: str, profile: StoredProfile, correction: bytes, room: StoredRoom | None
 ) -> None:
     """Write a profile folder, profile.json last so a listed profile has the rest (blocking)."""
     Path(profile_dir).mkdir(parents=True, exist_ok=True)
-    correction_path = Path(profile_dir, CORRECTION_FILENAME)
+    correction_path = Path(profile_dir, _correction_filename(profile))
     Path(f"{correction_path}.tmp").write_bytes(correction)
     Path(f"{correction_path}.tmp").replace(correction_path)
     if room is not None:
-        _write_json(os.path.join(profile_dir, ROOM_FILENAME), room.to_dict())
-    _write_json(os.path.join(profile_dir, PROFILE_FILENAME), profile.to_dict())
+        write_json(os.path.join(profile_dir, ROOM_FILENAME), room.to_dict())
+    write_json(os.path.join(profile_dir, PROFILE_FILENAME), profile.to_dict())
+    # the taps before these stay for a stream that is about to open them
+    kept = {correction_path.name, _correction_filename(profile, before=1)}
+    for taps in Path(profile_dir).glob("correction*.wav"):
+        if taps.name not in kept:
+            taps.unlink(missing_ok=True)
 
 
-def _write_json(path: str, data: dict[str, Any]) -> None:
-    """Write JSON to a file through a temporary file, so a reader never sees half of it (blocking)."""
-    Path(f"{path}.tmp").write_text(json_dumps(data), encoding="utf-8")
-    Path(f"{path}.tmp").replace(path)
+def _correction_filename(profile: StoredProfile, before: int = 0) -> str:
+    """
+    Return the name of the file that holds the taps of a profile.
+
+    :param profile: The profile.
+    :param before: How many changes of the taps to go back.
+    """
+    revision = profile.correction.revision - before
+    return CORRECTION_FILENAME if revision <= 0 else f"correction_{revision}.wav"

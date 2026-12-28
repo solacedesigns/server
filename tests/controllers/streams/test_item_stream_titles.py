@@ -16,7 +16,7 @@ from aiohttp import web
 from music_assistant_models.enums import MediaType
 from music_assistant_models.streamdetails import StreamMetadata
 
-from music_assistant.constants import IcyMetadata
+from music_assistant.constants import ATTR_SHOWN_AS, MASS_LOGO_ONLINE, IcyMetadata
 from music_assistant.controllers.streams import controller as controller_mod
 from tests.controllers.streams.route_rig import (
     FakeStreamResponse,
@@ -65,6 +65,7 @@ async def _serve_item(
     icy_metadata: IcyMetadata,
     asks_for_metadata: bool = True,
     stream_image_url: str | None = None,
+    shown_as: str | None = None,
 ) -> _RecordingStreamResponse:
     """
     Serve one queue item over the single item route and return the answer.
@@ -74,6 +75,7 @@ async def _serve_item(
     :param icy_metadata: The ICY metadata setting of the player.
     :param asks_for_metadata: Whether the player asks for metadata in the stream.
     :param stream_image_url: The artwork for the current radio track.
+    :param shown_as: The title that hides what the queue item is, if any.
     """
     controller, request, _ = single_item_handler_stopping_early(
         is_realtime=True, capture_ffmpeg=monkeypatch
@@ -88,6 +90,8 @@ async def _serve_item(
     queue_item = controller.mass.player_queues.get_item.return_value
     queue_item.media_type = media_type
     queue_item.image = SimpleNamespace(path=IMAGE_URL)
+    if shown_as:
+        queue_item.extra_attributes[ATTR_SHOWN_AS] = shown_as
     # the queue still plays another item, as when a player fetches its next item ahead
     controller.mass.player_queues.get.return_value.current_item = SimpleNamespace(
         name="Other", streamdetails=None, image=None
@@ -143,6 +147,23 @@ async def test_radio_icy_uses_current_song_artwork(monkeypatch: pytest.MonkeyPat
     assert response.body == _framed(
         f"StreamTitle='Band - Song';StreamURL='{song_image}'".encode(), FULL_INTERVAL
     )
+
+
+async def test_the_stream_of_a_hidden_item_names_only_its_other_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither the titles in the stream nor its headers tell what the item is."""
+    response = await _serve_item(
+        monkeypatch,
+        MediaType.RADIO,
+        icy_metadata=IcyMetadata.FULL,
+        stream_image_url="http://image/song.jpg",
+        shown_as="Music Quiz",
+    )
+
+    assert response.headers["icy-name"] == "Music Quiz"
+    metadata = f"StreamTitle='Music Quiz';StreamURL='{MASS_LOGO_ONLINE}'".encode()
+    assert response.body == _framed(metadata, FULL_INTERVAL)
 
 
 @pytest.mark.parametrize(

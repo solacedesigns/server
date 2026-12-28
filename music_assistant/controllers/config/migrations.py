@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any, Final, TypeIs
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     CrossfadeMode,
+    IdentifierType,
+    ProviderType,
     TaskScheduleType,
     VolumeNormalizationMode,
 )
@@ -37,6 +39,8 @@ from music_assistant.constants import (
     CONF_ENABLE_ICY_METADATA,
     CONF_ENABLED,
     CONF_ICON,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
@@ -81,6 +85,7 @@ from music_assistant.controllers.config.player_split import (
 from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQUEUE_SELECT_ARTIST
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
+from music_assistant.helpers.upnp import get_sonos_zone
 from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.providers.filesystem_local.constants import (
     CONF_FILE_NAMES_REREAD_DUE,
@@ -742,6 +747,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_emby_album_artists_heal(data):
         changed = True
 
+    # Mark each music provider instance so the music controller moves its library sync tasks
+    # still on the former 12 hour default to 24 hours once it loads, if it is a streaming provider.
+    # TODO: remove after 2.13 release
+    if _migrate_library_sync_schedule(data):
+        changed = True
+
     # Drop the nicovideo mail/password/MFA credentials, which are no longer used since the
     # provider only supports logging in with a user_session cookie.
     # TODO: remove after 2.13 release
@@ -925,6 +936,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Give stored DSP configs and presets the Safety Limiter a new config starts with, once.
     # TODO: remove after 2.13 release
     if _migrate_dsp_default_limiter(data):
+        changed = True
+
+    # Give every stored Sonos speaker the zone of its chassis, which rules out the output of
+    # another zone while the speaker is away. It reads the split tree, so it runs after the split.
+    # TODO: remove after 2.13 release
+    if _migrate_sonos_zones(data):
         changed = True
 
     return changed
@@ -1941,6 +1958,42 @@ def _migrate_emby_album_artists_heal(data: dict[str, Any]) -> bool:
     return True
 
 
+def _migrate_library_sync_schedule(data: dict[str, Any]) -> bool:
+    """
+    Mark each music provider instance for a move of its library sync schedule, once.
+
+    The tasks controller stores the full schedule of every scheduled task, so a changed default
+    never reaches existing installs. Whether a provider streams is only known once it loads,
+    so the music controller acts on the marker and clears it. Guarded by
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED so a 12 hour schedule the user picks afterwards is kept.
+    Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS, {})
+    if not isinstance(all_provider_configs, dict):
+        all_provider_configs = {}
+    marked = 0
+    for provider_cfg in all_provider_configs.values():
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("type") != ProviderType.MUSIC.value
+            # its own migration already moved the former default, so 12 hours is a user's choice
+            or provider_cfg.get("domain") == "apple_music"
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_LIBRARY_SYNC_SCHEDULE_PENDING] = True
+        marked += 1
+    if marked:
+        LOGGER.info("Scheduled a library sync schedule check for %d music provider(s)", marked)
+    # claim the marker even when nothing was marked, so a provider added later keeps its schedule
+    data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] = True
+    return True
+
+
 def _migrate_nicovideo_drop_mail_login(data: dict[str, Any]) -> bool:
     """Remove the stored mail, password and MFA code from every nicovideo provider instance."""
     all_provider_configs = data.get(CONF_PROVIDERS, {})
@@ -2864,6 +2917,35 @@ def _migrate_dsp_default_limiter(data: dict[str, Any]) -> bool:
     if added:
         LOGGER.info("Added a Safety Limiter to %d DSP config(s)", added)
     return True
+
+
+def _migrate_sonos_zones(data: dict[str, Any]) -> bool:
+    """
+    Store the zone of every stored Sonos speaker that has none.
+
+    Returns True when the settings were modified.
+    """
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    if not isinstance(protocols, dict):
+        return False
+    changed = False
+    for protocol_id, record in protocols.items():
+        if _provider_domain(data, record) not in ("sonos", "sonos_s1"):
+            continue
+        # the id of a Sonos protocol is its UUID, also when the split stored no identifiers
+        if not (zone := get_sonos_zone(protocol_id)):
+            continue
+        if not isinstance(values := record.get("values"), dict):
+            values = record["values"] = {}
+        if not isinstance(identifiers := values.get(CONF_PROTOCOL_IDENTIFIERS), list):
+            identifiers = values[CONF_PROTOCOL_IDENTIFIERS] = []
+        if any(
+            isinstance(item, list) and item[:1] == [IdentifierType.ZONE] for item in identifiers
+        ):
+            continue
+        identifiers.append([IdentifierType.ZONE.value, zone])
+        changed = True
+    return changed
 
 
 def _is_gain(value: Any) -> TypeIs[int | float]:

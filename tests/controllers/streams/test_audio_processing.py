@@ -8,6 +8,7 @@ import logging
 import math
 import time
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -35,6 +36,7 @@ from music_assistant_models.dsp import (
     ToneControlFilter,
 )
 from music_assistant_models.enums import (
+    ChannelLayout,
     ContentType,
     CrossfadeMode,
     MediaType,
@@ -71,7 +73,9 @@ from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimi
 from music_assistant.helpers import dsp
 from music_assistant.helpers.dsp import (
     ComplexFilter,
+    RoomCorrectionPreview,
     RoomCorrectionStage,
+    VirtualBass,
     filter_to_ffmpeg_params,
     room_correction_params,
 )
@@ -376,6 +380,41 @@ def test_an_output_that_plays_loudness_is_not_bit_perfect(
     assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
 
 
+@pytest.mark.parametrize(("speaker_delays_ms", "bit_perfect"), [({}, True), ({"BL": 4.38}, False)])
+def test_an_output_with_speaker_delays_is_not_bit_perfect(
+    speaker_delays_ms: dict[str, float], bit_perfect: bool
+) -> None:
+    """Speaker delays alter the samples, though they are not one of the DSP filters."""
+    manager, _mass, _queue_data, streamdetails, lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    headroom = codec_audio_format(ContentType.PCM_F32LE, 44100, 32)
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=headroom,
+        pcm_format=headroom,
+        normalization=None,
+        playback_speed=1.0,
+    )
+    lossless_plan.input_format = headroom
+    lossless_plan.output_details.output_format = codec_audio_format(ContentType.FLAC, 44100, 24)
+    lossless_plan.output_details.dsp = AudioDSPDetails(
+        state=DSPState.ENABLED,
+        speaker_delays_ms={AudioChannel(name): ms for name, ms in speaker_delays_ms.items()},
+    )
+    manager.update_output(
+        "player-1",
+        lossless_plan,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
+
+
 def test_shared_output_destinations_are_registered_atomically() -> None:
     """One shared output publishes all destinations in a single queue update."""
     manager, mass, _queue_data, streamdetails, output_plan, _lossy_plan = _manager_context()
@@ -428,6 +467,31 @@ def test_live_source_context_publishes_input_and_source_processing() -> None:
     assert details.crossfade_mode is CrossfadeMode.SOURCE
     assert details.volume_normalization_mode is VolumeNormalizationMode.SOURCE
     assert details.outputs == []
+    mass.players.trigger_player_update.assert_called_once_with("source-player")
+
+
+def test_refreshed_live_source_publishes_its_changed_input() -> None:
+    """A live source that switches codec during its stream shows the new one."""
+    manager, mass, source_session, _lossless_plan = _source_manager_context()
+    # nothing to publish before the stream is set up
+    manager.refresh_source("source-player")
+    assert source_session.active_source_audio is None
+    manager.update_source_context(
+        "source-player",
+        "source-session",
+        crossfade_enabled=True,
+        volume_normalization_enabled=True,
+    )
+    mass.players.trigger_player_update.reset_mock()
+
+    aac = codec_audio_format(ContentType.AAC, 48000, 24, bit_rate=256)
+    source_session.streamdetails.audio_format = aac
+    manager.refresh_source("source-player")
+
+    details = cast("ActiveSourceAudioDetails", source_session.active_source_audio)
+    assert details.input_format == aac
+    assert details.input_fidelity.quality == AudioQuality.STANDARD
+    assert details.crossfade_mode is CrossfadeMode.SOURCE
     mass.players.trigger_player_update.assert_called_once_with("source-player")
 
 
@@ -1207,7 +1271,7 @@ def test_player_output_plan_plays_the_channel_of_a_speaker(
     audio = StreamsAudio(cast("Any", mass))
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
-    plan = audio.get_player_output_plan("set-1", audio_format, audio_format, channel=channel)
+    plan = audio.get_player_output_plan("set-1", audio_format, audio_format, channels=(channel,))
 
     assert plan.filter_params == ["volume=-2.0dB", pan]
     assert plan.dsp_config_id == "set-1"
@@ -1402,7 +1466,11 @@ def test_player_output_plan_splits_the_bass_between_a_subwoofer_and_the_main_spe
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     plan = audio.get_player_output_plan(
-        "set-1", audio_format, audio_format, channel=channel, with_subwoofer=with_subwoofer
+        "set-1",
+        audio_format,
+        audio_format,
+        channels=None if channel is None else (channel,),
+        with_subwoofer=with_subwoofer,
     )
 
     assert _describe(plan.filter_params, 48000) == ["volume=-2.0dB", *filters]
@@ -1428,10 +1496,14 @@ def test_the_crossover_of_a_subwoofer_and_its_main_speakers_sums_flat(sample_rat
     audio_format = codec_audio_format(ContentType.PCM_F32LE, sample_rate, 32)
 
     subwoofer = audio.get_player_output_plan(
-        "set-1", audio_format, audio_format, channel=SpeakerChannel.LFE, with_subwoofer=True
+        "set-1", audio_format, audio_format, channels=(SpeakerChannel.LFE,), with_subwoofer=True
     ).filter_params
     main = audio.get_player_output_plan(
-        "set-1", audio_format, audio_format, channel=SpeakerChannel.FRONT_LEFT, with_subwoofer=True
+        "set-1",
+        audio_format,
+        audio_format,
+        channels=(SpeakerChannel.FRONT_LEFT,),
+        with_subwoofer=True,
     ).filter_params
 
     for frequency in (20, 30, 40, 60, 80, 100, 120, 160, 200, 300, 440, 1000):
@@ -1459,7 +1531,7 @@ def test_a_subwoofer_next_to_main_speakers_at_full_range_leaves_no_dip_at_the_cr
     audio_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
 
     subwoofer = audio.get_player_output_plan(
-        "set-1", audio_format, audio_format, channel=SpeakerChannel.LFE, with_subwoofer=True
+        "set-1", audio_format, audio_format, channels=(SpeakerChannel.LFE,), with_subwoofer=True
     ).filter_params
 
     assert _db(_response(subwoofer, 48000, 80)) == pytest.approx(-3.01, abs=0.05)
@@ -1679,7 +1751,7 @@ def _hires_capable_audio() -> tuple[StreamsAudio, MockProtocol]:
     """Return a StreamsAudio and the protocol of a player that can take 96 kHz / 24 bit."""
     mass = mock_player_mass()
     _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
-    protocol.declared_sample_rates = [(96000, 24)]
+    protocol.declared_sample_rates = [(96000, 16), (96000, 24)]
     return StreamsAudio(cast("Any", mass)), protocol
 
 
@@ -1735,6 +1807,80 @@ async def test_output_format_defaults_non_track_media_to_16_bit() -> None:
     audio, player = _hires_capable_audio()
 
     fmt = await audio.get_output_format("flac", player, 96000, 32, MediaType.RADIO)
+
+    assert fmt.bit_depth == 16
+
+
+@pytest.mark.parametrize(
+    ("listed_bit_depths", "source_bit_depth", "expected"),
+    [
+        ((24,), 16, 24),
+        ((16, 24), 16, 16),
+        ((16,), 24, 16),
+        ((16, 24), 24, 24),
+    ],
+)
+@pytest.mark.parametrize("content_bit_depth", [None, 32])
+@pytest.mark.parametrize("codec", ["flac", "wav"])
+@pytest.mark.asyncio
+async def test_output_format_stays_within_the_bit_depths_the_player_lists(
+    codec: str,
+    content_bit_depth: int | None,
+    listed_bit_depths: tuple[int, ...],
+    source_bit_depth: int,
+    expected: int,
+) -> None:
+    """A track keeps the depth of its source, unless the player only lists other depths."""
+    mass = mock_player_mass()
+    _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
+    # the 16 bit of another sample rate does not count for this one
+    protocol.declared_sample_rates = [
+        (44100, 16),
+        *((48000, bit_depth) for bit_depth in listed_bit_depths),
+    ]
+    audio = StreamsAudio(cast("Any", mass))
+
+    fmt = await audio.get_output_format(
+        codec,
+        protocol,
+        48000,
+        content_bit_depth or source_bit_depth,
+        MediaType.TRACK,
+        source_bit_depth=source_bit_depth,
+    )
+
+    assert (fmt.sample_rate, fmt.bit_depth) == (48000, expected)
+
+
+@pytest.mark.parametrize(
+    "media_type", [MediaType.RADIO, MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM]
+)
+@pytest.mark.asyncio
+async def test_output_format_sends_other_media_in_a_listed_bit_depth(
+    media_type: MediaType,
+) -> None:
+    """A player that only lists 24 bit gets 16 bit radio, live and flow audio as 24 bit."""
+    mass = mock_player_mass()
+    _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
+    protocol.declared_sample_rates = [(48000, 24)]
+    audio = StreamsAudio(cast("Any", mass))
+
+    fmt = await audio.get_output_format("flac", protocol, 48000, 16, media_type)
+
+    assert fmt.bit_depth == 24
+
+
+@pytest.mark.asyncio
+async def test_output_format_keeps_lossy_codecs_at_16_bit() -> None:
+    """A lossy codec goes out as 16 bit, also to a player that only lists 24 bit."""
+    mass = mock_player_mass()
+    _player, protocol = attach_mock(MockProvider("test", mass=mass), "protocol-1")
+    protocol.declared_sample_rates = [(48000, 24)]
+    audio = StreamsAudio(cast("Any", mass))
+
+    fmt = await audio.get_output_format(
+        "mp3", protocol, 48000, 32, MediaType.TRACK, source_bit_depth=24
+    )
 
     assert fmt.bit_depth == 16
 
@@ -1848,7 +1994,7 @@ async def test_single_stream_sends_no_more_bits_than_the_source_has(
         ContentType.from_bit_depth(content_bit_depth), 48000, content_bit_depth
     )
     audio, protocol = _hires_capable_audio()
-    protocol.declared_sample_rates = [(48000, player_bit_depth)]
+    protocol.declared_sample_rates = [(48000, 16), (48000, player_bit_depth)]
     picked: list[AudioFormat] = []
 
     async def _get_output_format(**kwargs: Any) -> AudioFormat:
@@ -1878,7 +2024,7 @@ async def test_processed_flow_stream_carries_the_bits_of_its_first_item(
     streamdetails = controller.mass.player_queues.get_item.return_value.streamdetails
     streamdetails.audio_format = codec_audio_format(ContentType.FLAC, 48000, start_bit_depth)
     audio, protocol = _hires_capable_audio()
-    protocol.declared_sample_rates = [(48000, 24)]
+    protocol.declared_sample_rates = [(48000, 16), (48000, 24)]
     picked: list[AudioFormat] = []
 
     async def _get_output_format(**kwargs: Any) -> AudioFormat:
@@ -2244,8 +2390,53 @@ def test_room_correction_plays_with_its_limiter_while_the_dsp_is_off() -> None:
         *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
     ]
     assert plan.output_details.dsp == AudioDSPDetails(
-        state=DSPState.ENABLED, filters=[ROOM_CORRECTION_LIMITER], room_correction_name="Sofa"
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER], room_correction_name="Sofa"
     )
+
+
+@pytest.mark.parametrize("preview", [False, True], ids=["saved", "preview"])
+@pytest.mark.parametrize(
+    ("layout", "channel", "with_subwoofer", "virtual_bass"),
+    [
+        (None, None, False, True),
+        (ChannelLayout.STEREO, SpeakerChannel.FRONT_LEFT, False, True),
+        # the speakers of a set whose subwoofer plays, each with a stream of its own
+        (None, SpeakerChannel.LFE, True, False),
+        (None, SpeakerChannel.FRONT_LEFT, True, False),
+        # a set that splits the bass of its one stream itself, or whose subwoofer is away
+        (ChannelLayout.LAYOUT_2_1, None, False, False),
+        (ChannelLayout.LAYOUT_5_1, None, False, False),
+    ],
+)
+def test_a_set_with_a_subwoofer_plays_its_room_correction_without_virtual_bass(
+    layout: ChannelLayout | None,
+    channel: SpeakerChannel | None,
+    with_subwoofer: bool,
+    virtual_bass: bool,
+    preview: bool,
+) -> None:
+    """No speaker of such a set plays virtual bass, since the subwoofer plays those notes itself."""
+    mass = _room_correction_mass(filters=[])
+    protocol = mass.players.get_output_protocol("protocol-1")
+    protocol._attr_channel_layout = layout
+    protocol.player.update_state()
+    audio = StreamsAudio(cast("Any", mass))
+    stage = replace(ROOM_CORRECTION_STAGE, virtual_bass=VirtualBass(120.0))
+    mass.room_correction.correction_stage.return_value = stage
+    if preview:
+        audio.set_room_correction_preview("player-1", RoomCorrectionPreview(stage))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    plan = audio.get_player_output_plan(
+        "protocol-1",
+        pcm_format,
+        pcm_format,
+        channels=None if channel is None else (channel,),
+        with_subwoofer=with_subwoofer,
+    )
+
+    played = room_correction_params(stage if virtual_bass else ROOM_CORRECTION_STAGE, pcm_format)
+    assert plan.filter_params[: plan.dsp_param_count] == played
 
 
 def test_a_room_correction_switched_off_takes_its_limiter_along() -> None:
@@ -2297,6 +2488,131 @@ def test_a_room_correction_the_stream_cannot_carry_is_not_reported() -> None:
 
     assert not any(isinstance(param, ComplexFilter) for param in plan.filter_params)
     assert plan.output_details.dsp.room_correction_name is None
+
+
+def test_a_bypassed_player_streams_without_its_dsp_and_room_correction() -> None:
+    """A bypass leaves the DSP filters and the room correction out until it is switched back."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_dsp_bypass("player-1", True)
+    bypassed = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_dsp_bypass("player-1", False)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert bypassed.filter_params == []
+    assert bypassed.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+    assert restored.output_details.dsp.filters == ROOM_CORRECTION_FILTERS
+
+
+def test_a_preview_plays_in_place_of_the_stored_room_correction() -> None:
+    """A preview replaces the stored profile ahead of the DSP filters, and names no profile."""
+    audio = StreamsAudio(cast("Any", _room_correction_mass()))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    preview_stage = RoomCorrectionStage("/rc/preview.wav", 48000, 2)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(preview_stage, -1.5))
+    previewing = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+    audio.set_room_correction_preview("player-1", None)
+    restored = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert previewing.filter_params == [
+        *room_correction_params(preview_stage, pcm_format),
+        "volume=-1.5dB",
+        *_dsp_params(ROOM_CORRECTION_FILTERS, pcm_format),
+    ]
+    assert previewing.output_details.dsp.room_correction_name is None
+    assert restored.output_details.dsp.room_correction_name == "Sofa"
+
+
+def test_a_preview_without_correction_plays_at_its_gain_through_the_limiter() -> None:
+    """The version without correction is level matched and limited as every other version is."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+
+    audio.set_room_correction_preview("player-1", RoomCorrectionPreview(None, -3.0))
+    plan = audio.get_player_output_plan("player-1", pcm_format, pcm_format)
+
+    assert plan.filter_params == [
+        "volume=-3.0dB",
+        *_dsp_params([ROOM_CORRECTION_LIMITER], pcm_format),
+    ]
+    assert plan.output_details.dsp == AudioDSPDetails(
+        state=DSPState.DISABLED, filters=[ROOM_CORRECTION_LIMITER]
+    )
+
+
+@pytest.mark.parametrize(
+    ("dsp_enabled", "playing", "preview", "bit_perfect"),
+    [
+        (True, False, None, True),
+        (True, True, None, False),
+        (True, False, RoomCorrectionPreview(ROOM_CORRECTION_STAGE), False),
+        (True, False, RoomCorrectionPreview(None, -3.0), False),
+        (True, False, RoomCorrectionPreview(None, 0.0), True),
+        (False, False, None, True),
+        (False, True, None, False),
+        (False, False, RoomCorrectionPreview(None, 0.0), False),
+    ],
+    ids=[
+        "none",
+        "profile",
+        "preview",
+        "preview_gain_only",
+        "preview_changes_nothing",
+        "dsp_off_none",
+        "dsp_off_profile",
+        "dsp_off_preview_limiter_only",
+    ],
+)
+def test_an_output_that_plays_room_correction_is_not_bit_perfect(
+    dsp_enabled: bool, playing: bool, preview: RoomCorrectionPreview | None, bit_perfect: bool
+) -> None:
+    """With a DSP that changes nothing, only what a correction, preview or its limiter alters counts."""
+    mass = _room_correction_mass(playing=playing, dsp_enabled=dsp_enabled, filters=[])
+    audio = StreamsAudio(cast("Any", mass))
+    source_format = codec_audio_format(ContentType.FLAC, 48000, 24)
+    pcm_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32)
+    audio.set_room_correction_preview("player-1", preview)
+    manager, _mass, _queue_data, streamdetails, _lossless_plan, _lossy_plan = _manager_context()
+    streamdetails.audio_format = source_format
+    manager.update_item_runtime(
+        "queue-1",
+        "session-1",
+        "item-1",
+        input_format=pcm_format,
+        pcm_format=pcm_format,
+        normalization=None,
+        playback_speed=1.0,
+    )
+
+    manager.update_output(
+        "player-1",
+        audio.get_player_output_plan("player-1", pcm_format, source_format),
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    chain = cast("AudioProcessingChain", streamdetails.audio_processing)
+    assert chain.outputs[0].fidelity.bit_perfect is bit_perfect
+
+
+def test_a_preview_without_correction_stays_out_where_the_corrections_cannot_play() -> None:
+    """A mono stream plays the stereo versions unchanged, so the one without correction too."""
+    mass = _room_correction_mass(playing=False, dsp_enabled=False)
+    audio = StreamsAudio(cast("Any", mass))
+    mono_format = codec_audio_format(ContentType.PCM_F32LE, 48000, 32, channels=1)
+
+    audio.set_room_correction_preview(
+        "player-1", RoomCorrectionPreview(None, -3.0, stereo_only=True)
+    )
+    plan = audio.get_player_output_plan("player-1", mono_format, mono_format)
+
+    assert plan.filter_params == []
+    assert plan.output_details.dsp == AudioDSPDetails(state=DSPState.DISABLED)
 
 
 @pytest.mark.asyncio
