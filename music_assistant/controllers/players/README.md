@@ -362,6 +362,7 @@ Every veto is checked before any shared value may match, so two sides that diffe
 - A UUID or serial number only vetoes within one domain: a Chromecast reports its cast uuid as UUID, DLNA its UDN, MusicCast and Bose their device id, so one device has several of them.
 - A zone tells the outputs of one chassis apart, which share its MAC address and IP. It identifies nothing on its own, as every chassis has a first zone.
 - A side that reports no zone is in the main zone (`MAIN_ZONE`) when a player is chosen for it. So the AirPlay or DLNA receiver of an AV receiver lands on its main zone, never on another one. A protocol that was attached to another zone before stays there.
+- A protocol that reports a zone is held to the zone of the player it was attached to before, also while the player's own protocol is away: the zone that protocol last reported. So the output of a Sonos headphone zone that an earlier version put on the speaker's player can not keep that player when it is back before the speaker.
 - A chassis whose every zone has a receiver of its own (a BluOS multi-zone streamer) can not tell those receivers apart. The first one seen joins the main zone; the others are players of their own, never outputs of a wrong zone.
 - A MAC address never vetoes, as a device has one per network interface. Null and broadcast addresses identify nothing, and the locally-administered bit is ignored because some protocols report the hardware address with that bit set.
 - A shared IP address alone is the last resort. It never ties two native devices that each have a hardware MAC address, as one host can carry several of them.
@@ -777,7 +778,10 @@ members as they are:
   another player that does not play;
 - what a command runs under the lock of the group;
 - playback that the server continues by itself (`without_member_power_on`): the next items of a
-  queue that played out and a restart of what plays for a changed setting.
+  queue that played out, a restart of what plays for a changed setting or after a stall, and the
+  resume after an announcement, a voice request, a calibration, a room correction measurement or a
+  regroup (a leader that leaves, a move to another protocol, a group moved at the speakers, a room
+  that joins).
 
 Every other command that starts the group waits for its members also while the group plays, and
 what it plays goes on meanwhile.
@@ -1247,7 +1251,10 @@ example.
    registers no protocol for a speaker while its set names it. A protocol of another provider that
    still finds such a speaker gets a new player, which the user removes.
 8. A protocol whose device plays 5.1 or 7.1 lists 6 or 8 next to 2 in the `channels` of each
-   `PlayableFormat` it takes that layout in. FLAC, WAV and raw PCM carry a layout. The sample
+   `PlayableFormat` it takes that layout in. FLAC, WAV and raw PCM carry a layout, and Dolby
+   Digital Plus (`ContentType.EAC3`) carries 5.1, over HLS (`Delivery.HLS`) at 48 kHz only. A
+   player that lists 5.1 only in Dolby Digital Plus gets that codec for the items with more than
+   two channels, and every other item in stereo in its usual codec. The sample
    rates and bit depths of a `PlayableFormat` hold for every channel count it lists, so a layout
    with other limits gets an entry of its own. The output channels setting of the protocol then
    offers 5.1 or 7.1, and a stream in that layout arrives in the order FL FR FC LFE BL BR, in

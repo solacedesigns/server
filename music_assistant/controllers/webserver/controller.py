@@ -18,7 +18,7 @@ import re
 import secrets
 import socket
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from concurrent import futures
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
@@ -99,7 +99,7 @@ from music_assistant.helpers.webserver import Webserver
 from music_assistant.models.core_controller import CoreController
 
 from .api_docs import generate_commands_json, generate_openapi_spec, generate_schemas_json
-from .auth import AuthenticationManager
+from .auth import SIGN_IN_EXPIRED_MESSAGE, AuthenticationManager
 from .helpers.api_output import api_output_context
 from .helpers.auth_middleware import (
     get_authenticated_user,
@@ -534,6 +534,8 @@ class WebserverController(CoreController):
         routes.append(("GET", "/auth/providers", self._handle_auth_providers))
         routes.append(("GET", "/auth/authorize", self._handle_auth_authorize))
         routes.append(("GET", "/auth/callback", self._handle_auth_callback))
+        routes.append(("GET", "/auth/passkey", self._handle_passkey_page))
+        routes.append(("POST", "/auth/passkey", self._handle_passkey_answer))
         # add first-time setup routes
         routes.append(("GET", "/setup", self._handle_setup_page))
         routes.append(("POST", "/setup", self._handle_setup))
@@ -741,13 +743,18 @@ class WebserverController(CoreController):
         """
         Disconnect all WebSocket clients that authenticated with the given token.
 
+        The Sendspin connections forwarded for that token are closed as well.
+
         :param token_id: Id of the token that is no longer valid.
         """
         self._disconnect_websockets(lambda client: client.token_id == token_id, "token revocation")
+        self._close_forwarded_sendspin_connections(lambda forwarded: forwarded.token_id == token_id)
 
     def disconnect_websockets_for_user(self, user_id: str) -> None:
         """
         Disconnect all WebSocket clients of the given user, and drop its provider page addresses.
+
+        The Sendspin connections forwarded for that user are closed as well.
 
         Call this whenever the access of the user changes, so that nothing it opened before goes
         on with the access it had.
@@ -761,6 +768,7 @@ class WebserverController(CoreController):
             ),
             "user action",
         )
+        self._close_forwarded_sendspin_connections(lambda forwarded: forwarded.user_id == user_id)
         self.provider_pages.drop_user(user_id)
 
     def update_active_user(self, user: User) -> None:
@@ -793,22 +801,30 @@ class WebserverController(CoreController):
     def forwarded_sendspin_connection(
         self,
         forwarded_ws: ClientWebSocketResponse,
-        is_own_api_connection: Callable[[WebsocketClientHandler], bool],
+        is_own_api_connection: Callable[[WebsocketClientHandler], bool] | None = None,
+        *,
+        user_id: str | None = None,
+        token_id: str | None = None,
     ) -> Iterator[None]:
         """
         Hold this while a browser or app player is forwarded to the internal Sendspin server.
 
         The player that connects over the forwarded connection is bound to the API connections
         of the same browser or app, which gives their user access to that player without
-        modifying the user's player filter.
+        modifying the user's player filter. The connection is closed together with the API
+        connections of the user or token it is forwarded for.
 
         :param forwarded_ws: The webserver's own connection to the internal Sendspin server.
-        :param is_own_api_connection: Returns True for an API connection of that browser or app.
+        :param is_own_api_connection: Returns True for an API connection of that browser or app,
+            or None to bind the player to no API connection.
+        :param user_id: Id of the user the connection is forwarded for, None when its session
+            closes the connection itself.
+        :param token_id: Id of the token the connection was authenticated with, if any.
         """
         # the Sendspin server sees the connection come in from the address it was dialed from
         dialed_from = _socket_address(forwarded_ws.get_extra_info("sockname"))
         self._forwarded_sendspin_connections[dialed_from] = _ForwardedSendspinConnection(
-            is_own_api_connection
+            forwarded_ws, is_own_api_connection, user_id, token_id
         )
         try:
             yield
@@ -833,6 +849,8 @@ class WebserverController(CoreController):
         if forwarded is None:
             return
         forwarded.player_id = player_id
+        if forwarded.is_own_api_connection is None:
+            return
         for client in list(self.clients):
             if forwarded.is_own_api_connection(client):
                 client.bind_sendspin_player(player_id)
@@ -846,7 +864,9 @@ class WebserverController(CoreController):
         :param client: The API connection that signed in.
         """
         for forwarded in self._forwarded_sendspin_connections.values():
-            if forwarded.player_id is not None and forwarded.is_own_api_connection(client):
+            if forwarded.player_id is None or forwarded.is_own_api_connection is None:
+                continue
+            if forwarded.is_own_api_connection(client):
                 client.bind_sendspin_player(forwarded.player_id)
 
     def create_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
@@ -1625,56 +1645,149 @@ class WebserverController(CoreController):
             if auth_result.success and auth_result.purpose == "test":
                 return web.Response(text=SIGN_IN_TEST_DONE_HTML, content_type="text/html")
 
-            if auth_result.success and auth_result.authorization_code:
-                return await self._hand_back_authorization_code(request, state, auth_result)
-
-            if not auth_result.success or not auth_result.user:
-                return await self._answer_failed_sign_in(request, state, auth_result)
-
-            # Create token
-            device_name = f"OAuth ({auth_result.provider_id})"
-            token = await self.auth.create_token(auth_result.user, device_name)
-
-            # Determine redirect URL (use return_url from OAuth flow or default to root)
-            final_redirect_url = auth_result.return_url or "/"
-            consent_card = ""
-
-            # Validate redirect URL for security
-            if auth_result.return_url:
-                is_valid, category = is_allowed_redirect_url(
-                    auth_result.return_url, request, self.base_url, self.external_url
-                )
-                if not is_valid:
-                    self.logger.warning("Invalid return_url blocked: %s", auth_result.return_url)
-                    final_redirect_url = "/"
-                elif category == "external":
-                    # External domain - require user consent
-                    consent_card = await self._render_consent_card(
-                        auth_result.return_url,
-                        state,
-                        build_code_redirect_url(auth_result.return_url, token),
-                    )
-            final_redirect_url = build_code_redirect_url(final_redirect_url, token)
-
-            success_html = await _render_template(
-                "oauth_callback.html",
-                {
-                    "{CONSENT_CARD}": consent_card,
-                    "{REQUIRES_CONSENT}": "true" if consent_card else "false",
-                    "{TOKEN}": _serialize_script_value(token),
-                    "{REDIRECT_URL}": _serialize_script_value(final_redirect_url),
-                },
-            )
-            return web.Response(
-                text=success_html,
-                content_type="text/html",
-                headers=SIGN_IN_CONSENT_HEADERS if consent_card else None,
-            )
+            return await self._answer_sign_in(request, state, auth_result)
         except Exception:
             self.logger.exception("Error during OAuth callback")
             return await self._render_sign_in_error_page(
                 "Something went wrong while signing in. Please try again.", status=500
             )
+
+    async def _handle_passkey_page(self, request: web.Request) -> web.Response:
+        """Handle request for the page that signs in with a passkey."""
+        return await self._render_passkey_page(request.query.get("state", ""))
+
+    async def _handle_passkey_answer(self, request: web.Request) -> web.Response:
+        """Handle the answer of the page that signs in with a passkey."""
+        state = request.query.get("state", "")
+        form: Mapping[str, Any] = {}
+        try:
+            form = await request.post()
+        except web.HTTPException:
+            raise
+        except Exception as err:  # noqa: BLE001 - a malformed form can raise about anything
+            # handled as an answer without a passkey
+            self.logger.debug("Unreadable answer of the passkey page: %s", type(err).__name__)
+        try:
+            try:
+                credential = json_loads(str(form.get("credential", "")))
+            except ValueError:
+                credential = None
+            result = await self.auth.finish_passkey_page_sign_in(
+                state,
+                str(form.get("challenge_id", "")),
+                credential if isinstance(credential, dict) else {},
+            )
+            if not result.success and self.auth.get_passkey_page_sign_in(state):
+                throttled = result.translation_key == RateLimited.translation_key
+                return await self._render_passkey_page(
+                    state, result.error, status=429 if throttled else 400
+                )
+            return await self._answer_sign_in(request, state, result)
+        except Exception:
+            self.logger.exception("Error during a sign-in with a passkey")
+            return await self._render_sign_in_error_page(
+                "Something went wrong while signing in. Please try again.", status=500
+            )
+
+    async def _render_passkey_page(
+        self, state: str, error: str | None = None, status: int = 200
+    ) -> web.Response:
+        """
+        Render the page that signs in with a passkey.
+
+        :param state: The state of the sign-in the page is for.
+        :param error: Why the previous try failed, if any.
+        :param status: HTTP status code for the response.
+        """
+        pending = self.auth.get_passkey_page_sign_in(state)
+        if not pending:
+            return await self._render_sign_in_error_page(SIGN_IN_EXPIRED_MESSAGE)
+        origin = str(URL(pending.redirect_uri).origin())
+        nonce = secrets.token_urlsafe(16)
+        page = await _render_template(
+            "passkey_sign_in.html",
+            {
+                "{PAGE_URL}": html.escape(
+                    build_query_redirect_url(pending.redirect_uri, {"state": state})
+                ),
+                "{CANCEL_URL}": html.escape(
+                    build_query_redirect_url("callback", {"error": "access_denied", "state": state})
+                ),
+                "{ORIGIN}": html.escape(origin),
+                "{SCRIPT_ORIGIN}": _serialize_script_value(origin),
+                "{STATE}": html.escape(state),
+                "{ERROR}": html.escape(error or ""),
+                "{ERROR_CLASS}": " show" if error else "",
+                "{NONCE}": nonce,
+            },
+        )
+        # no form-action: it would also hold for the redirect that returns to the client
+        content_security_policy = (
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self'; img-src 'self'; "
+            "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        return web.Response(
+            text=page,
+            content_type="text/html",
+            status=status,
+            headers={**SIGN_IN_CONSENT_HEADERS, "Content-Security-Policy": content_security_policy},
+        )
+
+    async def _answer_sign_in(
+        self, request: web.Request, state: str, auth_result: AuthResult
+    ) -> web.Response:
+        """
+        Answer the browser that completed a redirect sign-in, or failed to.
+
+        :param request: The request the browser returned with.
+        :param state: The state of the sign-in.
+        :param auth_result: The result of the sign-in.
+        """
+        if auth_result.success and auth_result.authorization_code:
+            return await self._hand_back_authorization_code(request, state, auth_result)
+
+        if not auth_result.success or not auth_result.user:
+            return await self._answer_failed_sign_in(request, state, auth_result)
+
+        # Create token
+        device_name = f"OAuth ({auth_result.provider_id})"
+        token = await self.auth.create_token(auth_result.user, device_name)
+
+        # Determine redirect URL (use return_url from OAuth flow or default to root)
+        final_redirect_url = auth_result.return_url or "/"
+        consent_card = ""
+
+        # Validate redirect URL for security
+        if auth_result.return_url:
+            is_valid, category = is_allowed_redirect_url(
+                auth_result.return_url, request, self.base_url, self.external_url
+            )
+            if not is_valid:
+                self.logger.warning("Invalid return_url blocked: %s", auth_result.return_url)
+                final_redirect_url = "/"
+            elif category == "external":
+                # External domain - require user consent
+                consent_card = await self._render_consent_card(
+                    auth_result.return_url,
+                    state,
+                    build_code_redirect_url(auth_result.return_url, token),
+                )
+        final_redirect_url = build_code_redirect_url(final_redirect_url, token)
+
+        success_html = await _render_template(
+            "oauth_callback.html",
+            {
+                "{CONSENT_CARD}": consent_card,
+                "{REQUIRES_CONSENT}": "true" if consent_card else "false",
+                "{TOKEN}": _serialize_script_value(token),
+                "{REDIRECT_URL}": _serialize_script_value(final_redirect_url),
+            },
+        )
+        return web.Response(
+            text=success_html,
+            content_type="text/html",
+            headers=SIGN_IN_CONSENT_HEADERS if consent_card else None,
+        )
 
     async def _hand_back_authorization_code(
         self, request: web.Request, state: str, result: AuthResult
@@ -1990,6 +2103,23 @@ class WebserverController(CoreController):
             )
             client.cancel()
 
+    def _close_forwarded_sendspin_connections(
+        self, predicate: Callable[[_ForwardedSendspinConnection], bool]
+    ) -> None:
+        """
+        Close every forwarded Sendspin connection the given predicate selects.
+
+        :param predicate: Returns True for each connection that must be closed.
+        """
+        for forwarded in self._forwarded_sendspin_connections.values():
+            if not predicate(forwarded):
+                continue
+            self.logger.debug(
+                "Closing the forwarded Sendspin connection of player %s", forwarded.player_id
+            )
+            # whoever forwards the connection closes the client's side once this side ends
+            self.mass.create_task(forwarded.forwarded_ws.close())
+
 
 def _error_status(error: MusicAssistantError) -> int:
     """
@@ -2066,8 +2196,13 @@ def _url_origin(url: str) -> str:
 class _ForwardedSendspinConnection:
     """A Sendspin connection this webserver forwards for a browser or app player."""
 
-    # tells whether an API connection belongs to that browser or app
-    is_own_api_connection: Callable[[WebsocketClientHandler], bool]
+    # the webserver's own connection to the Sendspin server
+    forwarded_ws: ClientWebSocketResponse
+    # tells whether an API connection belongs to that browser or app, None to bind to none
+    is_own_api_connection: Callable[[WebsocketClientHandler], bool] | None
+    # the user and token the connection was authenticated with
+    user_id: str | None
+    token_id: str | None
     # the player that connected over it
     player_id: str | None = None
 

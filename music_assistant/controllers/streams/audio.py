@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 import weakref
@@ -110,9 +111,13 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.player_queues.helpers import played_as_part_of_album
 from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_ANALYSIS_DOMAIN,
     LOUDNESS_PROVIDER_PRIORITY,
+    PROVIDER_LOUDNESS_DOMAIN,
     RelatedLoudness,
     RelatedLoudnessBasis,
+    is_same_loudness,
+    stereo_mix_loudness,
 )
 from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
@@ -228,6 +233,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
+    get_fold_scale,
     get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -253,6 +259,7 @@ from music_assistant.models.media_capabilities import AudioSourceMixin, AudioStr
 from music_assistant.models.music_provider import (
     MusicProvider,
     ProviderPlayingElsewhereError,
+    ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
 
@@ -1437,7 +1444,10 @@ class StreamsAudio:
         Compatible provider mappings are reselected while the owning provider has no free
         source-stream slot. A source that holds such a slot and that nothing needs is stopped
         first, and another queue holding that slot is made to give it up when it is paused, or
-        when it plays the account for someone other than the owner this playback is for.
+        when it plays the account for someone other than the owner this playback is for. As a
+        last resort, another queue whose playback holds the only slot is stopped when the
+        provider's take-over setting lets this start do so (see
+        PlayerQueuesController.has_stream_slot_to_take_over).
         Other AudioErrors propagate as on a direct buffer request.
 
         :param queue_item: Queue item whose source should be buffered.
@@ -1447,7 +1457,8 @@ class StreamsAudio:
         :param allow_provider_match: Whether an on-demand cross-provider match may widen
             the candidates when all are saturated.
         :param take_over_slots: Whether another queue may be made to give up the slot it
-            holds, as a paused queue or one playing the account for someone else does.
+            holds, as a paused queue, one playing the account for someone else or one whose
+            playback this start takes over does.
         :param consumer_connected: Reports whether the consumer this audio is for is still
             connected; once it reports False, no source is opened for it.
         :param user: The party the buffer is for, which uses it from here until it calls
@@ -1455,8 +1466,8 @@ class StreamsAudio:
         :return: The buffer, or None when the consumer reported it left or the queue no
             longer wants audio for the item.
         :raises ProviderStreamLimitError: If no source slot becomes available within the budget.
-        :raises ProviderStreamHeldError: If another player's realtime playback holds the only
-            slot of the source and the item needs a new one, refused without waiting.
+        :raises ProviderStreamHeldError: If another player's playback holds the only slot of the
+            source and the item needs a new one, refused without waiting.
         """
         lock_key = (queue_item.queue_id, queue_item.queue_item_id)
         if (buffer_lock := self._audio_buffer_locks.get(lock_key)) is None:
@@ -2089,6 +2100,27 @@ class StreamsAudio:
             protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
         )
 
+    def pulled_level_offset(self, streamdetails: StreamDetails, channels: int) -> float | None:
+        """
+        Return the gain in dB that brings a pulled item to the level its stereo mix plays at.
+
+        For a protocol that pulls a queue item by itself (`StreamsController.get_stream()`) in
+        more than two channels: it plays at the gain of its stereo mix, so a player that plays
+        it unfolded is this much too loud. Ask it once the item gave its first audio.
+
+        :param streamdetails: The stream details of the item.
+        :param channels: The channel count the item is pulled in.
+        :return: None for an item whose gain does not follow from a loudness, which has no
+            level to be brought to.
+        """
+        if streamdetails.volume_normalization_mode not in (
+            VolumeNormalizationMode.DYNAMIC,
+            VolumeNormalizationMode.MEASUREMENT_ONLY,
+        ):
+            return None
+        audio_buffer = cast("AudioBuffer | None", streamdetails.buffer)
+        return self._unfolded_level_offset(streamdetails, audio_buffer, channels)
+
     def item_output_format(
         self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
     ) -> AudioFormat:
@@ -2365,6 +2397,7 @@ class StreamsAudio:
         continues_play_from_start: bool = False,
         lead_in: FilterLeadIn | None = None,
         flow_layout: FlowLayout | None = None,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -2397,6 +2430,9 @@ class StreamsAudio:
         :param flow_layout: For an item of a continuous stream that is built in the layout of
             a multi-channel player: the layout the item is brought into, in the channel
             count ``pcm_format`` has.
+        :param pulled: Whether a protocol pulls the item by itself as raw PCM. It then plays at
+            the gain of its stereo mix in every channel count, and the protocol brings the
+            players that play it unfolded to the level of that mix (`pulled_level_offset`).
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -2513,6 +2549,12 @@ class StreamsAudio:
                 seek_position_ms,
                 loudness_estimate,
                 album_loudness,
+                # a pulled item keeps the gain of its stereo mix, see `pulled_level_offset`
+                0.0
+                if pulled
+                else self._unfolded_level_offset(
+                    streamdetails, audio_buffer, pcm_format.channels, flow_layout
+                ),
             )
 
             # handle playback speed
@@ -2896,6 +2938,7 @@ class StreamsAudio:
             exact_seek=exact_buffer_seek,
             consumer_connected=consumer_connected,
             seek_position_ms=start_ms,
+            pulled=pulled,
         )
         try:
             async for chunk in item_stream:
@@ -3109,6 +3152,7 @@ class StreamsAudio:
                             playback_speed=fade_in_playback_speed,
                             session_id=session_id,
                             prepared_buffer=fade_in_audio_buffer,
+                            pulled=pulled,
                         )
                         async with aclosing(fade_in_stream):
                             async for chunk in fade_in_stream:
@@ -4402,6 +4446,7 @@ class StreamsAudio:
         seek_position_ms: int,
         loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
         album_loudness: asyncio.Task[float | None] | None,
+        level_offset: float,
     ) -> tuple[list[str], GainStage | None, float | None]:
         """
         Prepare the volume normalization of a queue item stream whose buffer is ready.
@@ -4417,6 +4462,8 @@ class StreamsAudio:
             started, with the stream details it was started for.
         :param album_loudness: The lookup of the loudness of the album the item plays as part
             of, if one was started.
+        :param level_offset: The gain in dB the stream plays at on top of a gain that follows
+            from a loudness (see `_unfolded_level_offset`).
         :return: The filter params that apply the gain and its limiter, the gain stage that
             applies the gain instead of a filter, and the gain correction in dB.
         """
@@ -4469,8 +4516,9 @@ class StreamsAudio:
                     item_gain,
                     audio_buffer.pcm_format,
                     partial(self._correct_item_gain, streamdetails, item_gain),
+                    level_offset,
                 )
-            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
+            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000) + level_offset, 2)
             if gain_stage is None:
                 filter_params.append(f"volume={gain_correct}dB")
         elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
@@ -4482,10 +4530,11 @@ class StreamsAudio:
                 if streamdetails.target_loudness is not None
                 else 0.0
             )
-            if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness_album)
-            elif streamdetails.loudness is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness)
+            loudness, loudness_album = await self._get_stereo_mix_loudness(streamdetails)
+            if streamdetails.prefer_album_loudness and loudness_album is not None:
+                gain_correct = target_loudness - float(loudness_album) + level_offset
+            elif loudness is not None:
+                gain_correct = target_loudness - float(loudness) + level_offset
             else:
                 gain_correct = 0.0
             gain_correct = round(gain_correct, 2)
@@ -4710,11 +4759,12 @@ class StreamsAudio:
             self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
         if (
             streamdetails.prefer_album_loudness
-            and streamdetails.loudness is not None
             and (related is None or related.basis != RelatedLoudnessBasis.ALBUM)
+            and (own_loudness := (await self._get_stereo_mix_loudness(streamdetails))[0])
+            is not None
         ):
             # the item's own value tells more about its album than music outside of it
-            related = RelatedLoudness(streamdetails.loudness, RelatedLoudnessBasis.ALBUM, 1)
+            related = RelatedLoudness(own_loudness, RelatedLoudnessBasis.ALBUM, 1)
         if related is None or streamdetails.target_loudness is None:
             gain = self._fixed_normalization_gain(streamdetails)
             self.logger.debug(
@@ -4749,6 +4799,32 @@ class StreamsAudio:
         except Exception as err:  # noqa: BLE001 - an estimate must never fail a stream start
             self.logger.debug("Loudness estimate for %s failed: %s", streamdetails.uri, err)
             return None
+
+    async def _get_stereo_mix_loudness(
+        self, streamdetails: StreamDetails
+    ) -> tuple[float | None, float | None]:
+        """Return the loudness of the stereo mix of an item and of its album, in LUFS."""
+        loudness, loudness_album = streamdetails.loudness, streamdetails.loudness_album
+        channels = arriving_audio_format(streamdetails).channels
+        if channels <= 2 or (loudness is None and loudness_album is None):
+            return loudness, loudness_album
+        get_stored = partial(
+            self.mass.streams.audio_analysis.get_audio_analysis,
+            streamdetails.item_id,
+            streamdetails.provider,
+            media_type=streamdetails.media_type,
+        )
+        if (provided := await get_stored(priority=(PROVIDER_LOUDNESS_DOMAIN,))) is None:
+            return loudness, loudness_album
+        # the stream details can also hold a measurement, or an album value that comes from the
+        # tracks: those are of the stereo mix already
+        if is_same_loudness(loudness, provided.loudness_integrated):
+            stored = await get_stored(priority=(LOUDNESS_ANALYSIS_DOMAIN,))
+            measured = stored.loudness_integrated if stored is not None else None
+            loudness = stereo_mix_loudness(loudness, measured, channels)
+        if is_same_loudness(loudness_album, provided.loudness_album):
+            loudness_album = stereo_mix_loudness(loudness_album, None, channels)
+        return loudness, loudness_album
 
     def _fixed_normalization_gain(self, streamdetails: StreamDetails) -> float:
         """Return the configured fixed gain in dB for the media type of a stream."""
@@ -5151,11 +5227,30 @@ class StreamsAudio:
                 alternatives_left or busy_instances or match_pending or slot_to_take_over
             )
             if last_resort and not resumes:
-                # a realtime source keeps its slot until its item ends, so the budget would
-                # run out with nothing to show for it: refused as soon as one holds it instead
-                self.mass.player_queues.refuse_held_stream_slot(
-                    streamdetails.provider, queue_item.queue_id
-                )
+                # a source paced by playback keeps its slot until its item ends, so the budget
+                # would run out with nothing to show for it: refused as soon as one holds it instead
+                try:
+                    self.mass.player_queues.refuse_held_stream_slot(
+                        streamdetails.provider, queue_item.queue_id
+                    )
+                except ProviderStreamHeldError:
+                    # unless the provider's take-over setting lets this start stop it
+                    if not (
+                        take_over_slots
+                        and self.mass.player_queues.has_stream_slot_to_take_over(
+                            streamdetails.provider, queue_item.queue_id, stop_playback=True
+                        )
+                        and await self._take_over_stream_slot(
+                            streamdetails.provider,
+                            queue_item.queue_id,
+                            deadline,
+                            stop_playback=True,
+                        )
+                    ):
+                        raise
+                    # that playback stopped and its slot comes free: wait for it here
+                    final_pass = True
+                    continue
                 provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
                 if isinstance(provider, MusicProvider) and self._stream_slot_undecided(
                     provider, queue_item.queue_id
@@ -5290,9 +5385,17 @@ class StreamsAudio:
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
         :param take_over_slots: Whether another queue may be made to give its slot up.
-        :raises ProviderStreamLimitError: When another queue's realtime playback holds the slot.
+        :raises ProviderStreamLimitError: When another queue's playback holds the slot.
         """
-        self.mass.player_queues.refuse_held_stream_slot(provider_instance, queue_id)
+        try:
+            self.mass.player_queues.refuse_held_stream_slot(provider_instance, queue_id)
+        except ProviderStreamHeldError:
+            # unless the provider's take-over setting lets this start stop that playback
+            if take_over_slots and self.mass.player_queues.has_stream_slot_to_take_over(
+                provider_instance, queue_id, stop_playback=True
+            ):
+                return True
+            raise
         return take_over_slots and self.mass.player_queues.has_stream_slot_to_take_over(
             provider_instance, queue_id
         )
@@ -5313,10 +5416,11 @@ class StreamsAudio:
 
     def _stream_slot_undecided(self, provider: MusicProvider, queue_id: str) -> bool:
         """
-        Return whether it is open if another queue's realtime playback keeps the only slot.
+        Return whether it is open if another queue's playback keeps the only slot.
 
-        That is open while the slot is reserved for another queue, and while a realtime
-        source of another queue has the slot and no audio yet.
+        That is open while the slot is reserved for another queue, while a realtime source of
+        another queue has the slot and no audio yet, and while a source of another queue still
+        fills its buffer, which it may fill up.
 
         :param provider: The provider a slot is needed on.
         :param queue_id: The queue that needs the slot.
@@ -5329,9 +5433,14 @@ class StreamsAudio:
             return any(
                 reserved_for != queue_id for reserved_for in provider.stream_slot_reservations
             )
-        # a source that has its slot and no audio yet can still fail and give it back
+        # a source that has its slot and no audio yet can still fail and give it back, and one
+        # that still fills its buffer either gives it back or fills up and keeps it
         return any(
-            holder.is_realtime and holder.queue_id != queue_id and not holder.ready.is_set()
+            holder.queue_id != queue_id
+            and (
+                (holder.is_realtime and not holder.ready.is_set())
+                or (holder.is_buffering and not holder.paced_by_playback)
+            )
             for holder in provider.stream_slot_holders
         )
 
@@ -5404,7 +5513,7 @@ class StreamsAudio:
             raise ProviderPlayingElsewhereError(provider, device_name)
 
     async def _take_over_stream_slot(
-        self, provider_instance: str, queue_id: str, deadline: float
+        self, provider_instance: str, queue_id: str, deadline: float, stop_playback: bool = False
     ) -> bool:
         """
         Make another queue give up a slot of the given provider, within the capacity budget.
@@ -5412,6 +5521,8 @@ class StreamsAudio:
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
         :param deadline: Event loop time by which the handover has to be done.
+        :param stop_playback: Stop the queue whose playback holds the only slot instead (see
+            PlayerQueuesController.has_stream_slot_to_take_over).
         :return: Whether the other queue's session was ended, which frees its slot shortly.
         """
         remaining = deadline - asyncio.get_running_loop().time()
@@ -5422,7 +5533,7 @@ class StreamsAudio:
             # take longer than the budget of the playback waiting for them
             async with asyncio.timeout(remaining):
                 return await self.mass.player_queues.take_over_stream_slot(
-                    provider_instance, queue_id
+                    provider_instance, queue_id, stop_playback
                 )
         except TimeoutError:
             return False
@@ -6322,6 +6433,34 @@ class StreamsAudio:
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
         return dsp
+
+    def _unfolded_level_offset(
+        self,
+        streamdetails: StreamDetails,
+        audio_buffer: AudioBuffer | None,
+        stream_channels: int,
+        flow_layout: FlowLayout | None = None,
+    ) -> float:
+        """
+        Return the gain in dB that brings an item to the level its stereo mix plays at.
+
+        :param streamdetails: The stream details of the item.
+        :param audio_buffer: The buffer its audio is read from, None for one that holds the
+            channels of the stream.
+        :param stream_channels: Channel count of the stream.
+        :param flow_layout: The layout of a multi-channel player the stream is built in,
+            None for a stream that is in the layout its channel count names.
+        """
+        source_channels = arriving_audio_format(streamdetails).channels
+        if source_channels <= 2 or stream_channels <= 2:
+            return 0.0
+        # the loudness of an item is that of its stereo mix, whose fold turns every channel
+        # down. The folds on the way to this stream have done a part of that already
+        buffer_channels = audio_buffer.pcm_format.channels if audio_buffer else stream_channels
+        folded = get_fold_scale(source_channels, buffer_channels) * get_fold_scale(
+            buffer_channels, stream_channels, flow_layout.layout if flow_layout else None
+        )
+        return round(20 * math.log10(get_fold_scale(source_channels, 2) / folded), 2)
 
     def _layout_filter(
         self,

@@ -173,6 +173,17 @@ class PlaybackQuirk(Enum):
     REQUIRES_ZERO_WAV_DATA_SIZE = "requires_zero_wav_data_size"
     """The player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
 
+    REQUIRES_CONTENT_RANGE = "requires_content_range"
+    """
+    The player needs a stream it asks for as a part of a file to be answered as one.
+
+    Set this for a player that asks for a live source or a radio station with a Range
+    request that names both ends, and that only plays when the answer is that part of a
+    file with a length. Such a request for the first bytes of the stream is answered with
+    those bytes of a stream of its own, which declares a size and ends there. Every other
+    request is answered as for any player.
+    """
+
 
 # the deprecated properties of a protocol that a quirk stands for
 _DEPRECATED_QUIRK_PROPERTIES = {
@@ -196,8 +207,8 @@ class Delivery(StrEnum):
     """
     How a player can be handed a stream.
 
-    A file is WAV or MP3, an HLS stream FLAC; a way that a playable format names for another
-    codec is not used.
+    A file is WAV or MP3, an HLS stream FLAC or Dolby Digital Plus (E-AC-3); a way that a
+    playable format names for another codec is not used.
     """
 
     # one response without a length
@@ -217,7 +228,10 @@ class PlayableFormat:
     The deliveries are the only ways the player takes a stream in the codec, in order of
     preference. None declared leaves it to the traits of its protocol, see
     `PlayerProtocol.deliveries_for`. The channels are the channel counts the player takes a
-    stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1.
+    stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1. A layout that is listed
+    only in a codec that no playback quality level picks is played for the items with more
+    than two channels alone (see `ItemDelivery.multi_channel_codec`). Dolby Digital Plus goes
+    out as HLS at 48 kHz only.
     """
 
     codec: ContentType
@@ -573,6 +587,16 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    @property
+    def needs_short_hls_segments(self) -> bool:
+        """
+        Return whether the player needs short segments in an HLS stream with a length.
+
+        Set this for a player that can not hold two segments of 10 seconds of FLAC: it gets
+        segments of 2 seconds. A live HLS stream has short segments for every player.
+        """
+        return False
+
     @final
     def deliveries_for(self, codec: ContentType) -> tuple[Delivery, ...]:
         """
@@ -754,7 +778,9 @@ class PlayerProtocol(ABC):
 
         That is the layout its output channels setting asks for when its playable formats list it
         for the codec music goes out in, whoever it plays with (see
-        `StreamsAudio.requested_channel_count`). None for stereo.
+        `StreamsAudio.requested_channel_count`). None for stereo, also for a player that
+        plays the layout only for items with more than two channels (see
+        `ItemDelivery.multi_channel_codec`): its other music plays in stereo.
         """
         channels = self.mass.streams.audio.requested_channel_count(self, self.output_codec)
         return channels if channels > 2 else None
