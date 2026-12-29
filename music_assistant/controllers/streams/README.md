@@ -20,6 +20,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
   - [The Length of a Stream](#the-length-of-a-stream)
   - [A Track as a File](#a-track-as-a-file)
   - [A Track as HLS](#a-track-as-hls)
+  - [Audio Passthrough](#audio-passthrough)
   - [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)
   - [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file)
   - [Pacing](#pacing)
@@ -83,6 +84,7 @@ controllers/streams/
   audio_buffer.py      - AudioBuffer: in-memory PCM audio buffering with seek support
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC or Dolby Digital Plus segments in fragmented MP4
+  passthrough.py       - PassthroughFiles: the local files that can be passed through to a player (Dolby Atmos), and the copy of their compressed frames
   live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
   declared_length.py   - the size a stream without a length declares to a player that needs one, and StreamPart: such a stream as the answer to a request for a part of a file
   live_sources.py      - LiveSources: a live source that plays on a player, as the stream (or live HLS stream) a player fetches and as raw PCM, each stream of it opened as an AudioSourceStream that selects it on its plugin
@@ -241,12 +243,16 @@ A library track often has several copies: a local file, the same track on one or
 1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from.
 2. **Local first**: in the `prefer_local` mode, a non-streaming source (files, Plex, Subsonic, ...) before a streaming service.
 3. **Own accounts**: the playback user's own music sources before shared ones.
-4. **Quality**: the quality tier (unknown, low and high bit rate lossy, lossless, hi-res), then the mapping's quality score, which carries a small bonus for local and in-library copies.
-5. **Mapped instance**: the instance a copy is mapped on before another account standing in for it.
-6. **Ids**: the instance id, then the item id, so equal copies are tried in the same order at every selection and across restarts.
+4. **Channels**: a copy whose channels fit the playback target before one that does not. On a target that plays more than two channels that is a copy with more than two, on any other target a copy with at most two. So a lossy 5.1 copy plays before a lossless stereo one on a 5.1 player, and the stereo copy plays on a stereo player even when the 5.1 one is of a better quality. A copy whose channel count its provider does not report counts as stereo.
+5. **Quality**: the quality tier (unknown, low and high bit rate lossy, lossless, hi-res), then the mapping's quality score, which carries a small bonus for local and in-library copies.
+6. **Mapped instance**: the instance a copy is mapped on before another account standing in for it.
+7. **Ids**: the instance id, then the item id, so equal copies are tried in the same order at every selection and across restarts.
+
+What the target plays is read from the player of the queue at each selection (`StreamsAudio.queue_channel_count()`, see [Multi-channel Streams](#multi-channel-streams)): the most channels a track can play in there, as the stream details that settle the width of one item are not known yet. A group that gets a stereo stream counts as stereo, and a Sendspin group with a 5.1 or 7.1 layout as surround. An album chooses its source when it is queued, so it keeps the copies chosen for the player it was queued on when its queue moves to another one.
 
 **Upgrade pass.** With `upgrade_below_quality` set, a first copy known to be below that tier gives way to every copy of a better tier: first the ones that reach the threshold, in the order above, then the others, the closer to the threshold the sooner.
 
+- A copy whose channels do not fit the playback target is no upgrade while another copy does fit.
 - A copy of unknown format is not taken to be below the threshold, and its format is learned when it streams.
 - It is the only setting that relaxes the pin, local first and the own-account preference; a source the playback user may not use never serves them.
 - Audiobooks and podcast episodes are left out.
@@ -271,7 +277,7 @@ Accounts set to step in when a closer one is busy are ranked apart and follow al
 
 An account can also be busy outside Music Assistant, playing on a phone or in a car. Right before a source opens, its provider is asked for a device the stream must not take the account from (`MusicProvider.playing_elsewhere`), and told whether another candidate can still play the item. A device it names makes the candidate busy, and the error names that device when nothing else can play. When every candidate is busy, the last try goes to the best one that plays elsewhere rather than to a wait for a held slot: told that nothing else is left, its provider may let the stream take the account over, which starts at once.
 
-Every candidate carries a short reason ("pinned", "own account", "hi-res 96/24", "upgrade: lossless 44.1/16 over lossy 320 kbps", ...), logged at debug level as the stream source order. An album picks its one source at enqueue time with `select_container_source`, which ranks whole listings in a similar way (local first, own accounts, a listing with every track, then quality); see the player queues README.
+Every candidate carries a short reason ("pinned", "own account", "hi-res 96/24", "upgrade: lossless 44.1/16 over lossy 320 kbps", ...), logged at debug level as the stream source order. An album picks its one source at enqueue time with `select_container_source`, which ranks whole listings in a similar way (local first, own accounts, a listing with every track, the largest share of copies whose channels fit, then quality); see the player queues README.
 
 ## Streaming Pipeline
 
@@ -405,6 +411,7 @@ None of the quirks is a setting, as a user can not tell which ones a player need
 | `PlaybackQuirk.REQUIRES_COMPLETE_FILES` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
 | `PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE` | A data size of zero in the header of a WAV stream whose length is unknown, where every other player gets 0xFFFFFFFF | HEOS devices, which stop near 2 GiB of audio at 0xFFFFFFFF |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
+| `PlayableFormat.passthrough` | Audio passthrough of a local file in a format it decodes itself, when its setting asks for that (see [Audio Passthrough](#audio-passthrough)) | Sonos soundbars with Dolby Atmos |
 | `needs_short_hls_segments` | Segments of two seconds instead of ten in an HLS stream with its length (see [A Track as HLS](#a-track-as-hls)) | Cast devices, as a Chromecast Audio stays silent when it can not hold two segments of loud music |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
 | `default_icy_metadata` | The titles inside its streams without an end unless the user turns that off, or no setting for it when it is None (see [Titles in the Stream](#titles-in-the-stream)) | On: Sonos S1 and S2 speakers and Raumfeld rooms. None: Cast devices, squeezelite players, MusicCast devices, Samsung WAM speakers, Fully Kiosk and ESPHome media players |
@@ -538,6 +545,16 @@ The item meets what a file asks, apart from the codec: a known duration, normal 
   - A listed segment past the end of the audio carries none and is answered without a hold: a Sonos speaker asks for the next item only once it has every listed segment of this one, and a track mixed with the next ends short of its declared length by the length of the mix.
   - Once the source was read out, a request for the next segment of the run makes it before its hold, which tells whether the audio ended before it.
 - An HLS stream is kept under the id its url names, three per player at most, though one that is being read is never dropped, and they go when the queue stops, as files do.
+
+### Audio Passthrough
+
+Some formats carry more than the channels a decoder on the server gets out of them: Dolby Digital Plus drops its Atmos layer. A player that decodes such a format itself declares it (`PlayableFormat.passthrough`), and then has the `passthrough_formats` setting, which lists the formats that can be passed through to it. The formats are in one table (`PASSTHROUGH_FORMATS` in `passthrough.py`: codec, ffprobe profile, sample rate and channels); the id of each is what the setting stores, so it never changes. The setting shows with the 5.1 output channels only.
+
+- **Which items.** A track in one file of a provider that is no streaming service and opens the file itself (`open_local_file`): the audio of a streaming service is never handed on as it came (see the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md)), and a network drive that is read by url keeps the normal stream. ffprobe tells the format of the audio stream when the stream details of the item are resolved, and only for a player with a format picked and a file whose extension can hold one of the formats. The codec in the library is not used, as it can be that of a cover inside the file. The stream details get the format that was found.
+- **When.** `ItemDelivery.passes_through()` decides per item. The player plays alone and gets the channels of the file, and the item goes out as an HLS stream with its length: no flow stream, no other playback speed, no audio overlay, and no fade from the item before that is mixed or being mixed. The first answer stands for the playback session, apart from a player that gets company. Anything else gets the normal stream.
+- **How.** The compressed frames are copied (`-c:a copy`) into the segments of [A Track as HLS](#a-track-as-hls), with the same pacing. Every run of the copy gives the same bytes, so a new run has none of the seams of a new encode. The init segment comes from a copy of the first frame, as it describes the source, and the playlist has the length of the file. A start position is brought back to the frame that plays there. A run opens the file ten seconds early and drops the frames up to its first one, as a container can only be entered at certain points.
+- **What it plays without.** Crossfade on both sides (`crossfade_allowed`), DSP, room correction, volume normalization and the live DSP stage: the setting wins over all of them. The processing details report the codec of the file in and out, with nothing applied (`passthrough_output_plan`).
+- **No decoded audio.** Such an item has no `AudioBuffer`: `get_audio_buffer()` prepares none when the item starts or is next, and there is no live audio analysis. Only a stream that carries the item some other way reads it decoded. The queue learns that the item is loaded from the first bytes of a run and that it was served from its last segment. The buffer of the item after it is made ready once, by the first request for a segment of its last minute.
 
 ### A Stream without a Length as HLS
 
@@ -767,7 +784,8 @@ A stream has one of three widths: stereo, 5.1 (six channels) or 7.1 (eight chann
 stream on a player that takes one, and is folded to stereo on every other player.
 
 **Which width a stream gets** is answered in one place, `StreamsAudio.stream_channel_count()`
-(`queue_item_channel_count()` for a queue item). It is more than two only when all of this holds:
+(`queue_item_channel_count()` for a queue item, `queue_channel_count()` for the most any track
+of a queue can get, which the source selection ranks for). It is more than two only when all of this holds:
 
 - the output channels setting of the protocol that renders the audio asks for 5.1 or 7.1.
   For a queue item that is the protocol a play request picks
@@ -845,11 +863,14 @@ left plays stereo until its next start.
 **A protocol that pulls its audio** as raw PCM (`StreamsController.get_stream()`) and converts
 it for each of its players itself picks the channel count of every pull, and says so in
 `PlayerProtocol.pull_channel_count()`: for a source of a given channel count, and without one
-for the most channels it pulls any source in. The core asks it for a width in two places only,
+for the most channels it pulls any source in. The core asks it for a width in three places only,
 where it has to know the width of a pull before the pull is made: `queue_item_channel_count()`,
-so the buffer of an item holds what the pull reads, and the width check ahead of a crossfade in
+so the buffer of an item holds what the pull reads, `queue_channel_count()`, so the source
+selection ranks for what the pull can carry, and the width check ahead of a crossfade in
 a stream that is pulled, so two items are mixed only when both are pulled in the same count and
-play gapless otherwise.
+play gapless otherwise. A sync group answers with what its leader pulls. Before it is formed that
+is what the member that would lead pulls with the others in its group (see the sync group
+provider README), so the first track of a play is chosen and buffered for the group that plays it.
 Sendspin is such a protocol: while a member of a group has a 5.1 or
 7.1 layout, its session pulls a 5.1 or 7.1 source in that source's layout and a stereo source
 in stereo, so there a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade (see

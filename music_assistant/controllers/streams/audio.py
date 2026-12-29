@@ -83,6 +83,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
+    CONF_PASSTHROUGH_FORMATS,
     CONF_STEREO_SOURCES,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
@@ -166,6 +167,10 @@ from music_assistant.controllers.streams.item_gain import (
     corrected_gain,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
+from music_assistant.controllers.streams.passthrough import (
+    PassthroughFiles,
+    selected_passthrough_formats,
+)
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
@@ -1090,6 +1095,7 @@ class StreamsAudio:
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.audio")
         # the gains of the items that play with Automatic normalization on an estimate
         self.item_gains = ItemGains()
+        self.passthrough_files = PassthroughFiles(self)
         # the ids of the stream details of the items played as part of an album that started
         # playing; an id leaves with its stream details
         self._album_items_started: set[int] = set()
@@ -1422,6 +1428,7 @@ class StreamsAudio:
                 excluded_provider_instances,
             )
             queue_item.streamdetails = streamdetails
+            await self._identify_passthrough(queue_item, streamdetails)
             self.mass.streams.audio_analysis.record_related_items(
                 streamdetails, queue_item.media_item
             )
@@ -1463,12 +1470,17 @@ class StreamsAudio:
             connected; once it reports False, no source is opened for it.
         :param user: The party the buffer is for, which uses it from here until it calls
             ``release``. Without one this call only waits for the buffer, which keeps nothing.
-        :return: The buffer, or None when the consumer reported it left or the queue no
-            longer wants audio for the item.
+        :return: The buffer, or None when the consumer reported it left, the queue no longer
+            wants audio for the item, or a call without a user is for an item that is
+            passed through.
         :raises ProviderStreamLimitError: If no source slot becomes available within the budget.
         :raises ProviderStreamHeldError: If another player's playback holds the only slot of the
             source and the item needs a new one, refused without waiting.
         """
+        # the file of such an item goes to the player without being decoded. A user reads the
+        # decoded audio, for a stream that carries the item some other way
+        if user is None and self._passes_through(queue_item):
+            return None
         lock_key = (queue_item.queue_id, queue_item.queue_item_id)
         if (buffer_lock := self._audio_buffer_locks.get(lock_key)) is None:
             buffer_lock = asyncio.Lock()
@@ -2033,6 +2045,19 @@ class StreamsAudio:
             player, player.protocol_id, CONF_STEREO_SOURCES, STEREO_SOURCES_FRONT_SPEAKERS
         )
 
+    def get_passthrough_format_ids(self, player: PlayerProtocol) -> list[str]:
+        """
+        Return the formats a protocol is set to get passed through, by `PassthroughFormat.format_id`.
+
+        Stored where the output channels of that protocol are (see `get_output_channels`).
+
+        :param player: The protocol that renders the audio.
+        """
+        no_formats: list[str] = []
+        return self._get_rendering_protocol_value(
+            player, player.protocol_id, CONF_PASSTHROUGH_FORMATS, no_formats
+        )
+
     def requested_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
         """
         Return the channel count a player asks for in a codec: 2, 6 (5.1) or 8 (7.1).
@@ -2088,17 +2113,21 @@ class StreamsAudio:
 
         :param queue_item: The queue item, which plays on the player of its queue.
         """
-        protocol = self._get_next_play_protocol(
-            self.mass.player_queues.player_id_for(queue_item.queue_id)
+        return self._queue_channel_count(
+            queue_item.queue_id,
+            lambda protocol: [self.mass.streams.queue_item_codec(protocol, queue_item)],
         )
-        if protocol is None:
-            return 2
-        # the stream of a group is pulled by the protocol of its leader
-        if (pulled := protocol.resolve_output_protocol().pull_channel_count(None)) is not None:
-            return pulled
-        return self.stream_channel_count(
-            protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
-        )
+
+    def queue_channel_count(self, queue_id: str) -> int:
+        """
+        Return the most channels a track can play in on the player of a queue: 2, 6 or 8.
+
+        For whoever chooses what to play before there is an item with stream details, whose
+        own stream can be narrower (see `queue_item_channel_count`).
+
+        :param queue_id: The queue, stereo when it has no player that can play.
+        """
+        return self._queue_channel_count(queue_id, self.mass.streams.track_codecs)
 
     def pulled_level_offset(self, streamdetails: StreamDetails, channels: int) -> float | None:
         """
@@ -4128,11 +4157,14 @@ class StreamsAudio:
         :param sample_rate: PCM sample rate of the outgoing item, when known.
         :param next_sample_rate: PCM sample rate of the incoming item, when known.
         """
+        next_item = next_queue_item or self.mass.player_queues.get_next_item(
+            queue_item.queue_id, queue_item.queue_item_id
+        )
+        if any(item and self._passes_through(item) for item in (queue_item, next_item)):
+            self.logger.debug("Skipping crossfade: an item that is passed through has no mix")
+            return False
         if queue_item.streamdetails and (tail_overlap := queue_item.streamdetails.tail_overlap):
             # a declared overlap plays only into the track it was planned against
-            next_item = next_queue_item or self.mass.player_queues.get_next_item(
-                queue_item.queue_id, queue_item.queue_item_id
-            )
             if (
                 next_item is None
                 or next_item.queue_item_id != tail_overlap.next_queue_item_id
@@ -4171,9 +4203,6 @@ class StreamsAudio:
             self.logger.debug("Skipping crossfade: current item is not a track")
             return False
         # check if the next item is part of the same album
-        next_item = next_queue_item or self.mass.player_queues.get_next_item(
-            queue_item.queue_id, queue_item.queue_item_id
-        )
         if not next_item:
             # there is no next item!
             return False
@@ -6516,6 +6545,23 @@ class StreamsAudio:
             self.get_stereo_sources(protocol), input_channels, output_channels
         )
 
+    def _queue_channel_count(
+        self, queue_id: str, get_codecs: Callable[[PlayerProtocol], Iterable[ContentType]]
+    ) -> int:
+        """
+        Return the most channels the player of a queue gets a stream in.
+
+        :param queue_id: The queue.
+        :param get_codecs: Gives the codecs the stream can go out in for the protocol that plays.
+        """
+        protocol = self._get_next_play_protocol(self.mass.player_queues.player_id_for(queue_id))
+        if protocol is None:
+            return 2
+        # the stream of a group is pulled by the protocol of its leader
+        if (pulled := protocol.resolve_output_protocol().pull_channel_count(None)) is not None:
+            return pulled
+        return max(self.stream_channel_count(protocol, codec) for codec in get_codecs(protocol))
+
     def _get_next_play_protocol(self, player_id: str | None) -> PlayerProtocol | None:
         """
         Return the protocol a player renders through when it plays now, or None.
@@ -6704,6 +6750,38 @@ class StreamsAudio:
             stage = replace(stage, virtual_bass=None)
         params = room_correction_params(stage, input_format)
         return (params, profile) if params else None
+
+    def _passes_through(self, queue_item: QueueItem) -> bool:
+        """
+        Return whether an item is passed through to the player of its queue.
+
+        :param queue_item: The queue item.
+        """
+        return self.passthrough_files.get(
+            queue_item.streamdetails
+        ) is not None and self.mass.streams.passes_through(queue_item)
+
+    async def _identify_passthrough(
+        self, queue_item: QueueItem, streamdetails: StreamDetails
+    ) -> None:
+        """
+        Find out whether an item is passed through, on a player that is set to get such files.
+
+        :param queue_item: The queue item.
+        :param streamdetails: The stream details of the item.
+        """
+        if streamdetails.media_type != MediaType.TRACK:
+            return
+        protocol = self._get_next_play_protocol(
+            self.mass.player_queues.player_id_for(queue_item.queue_id)
+        )
+        if protocol is None or not selected_passthrough_formats(self, protocol):
+            return
+        if await self.passthrough_files.identify(streamdetails) is None:
+            return
+        # settled here, before the item before it can start a fade into it
+        if self.mass.streams.passes_through(queue_item, protocol):
+            streamdetails.volume_normalization_mode = VolumeNormalizationMode.DISABLED
 
     def _remove_live_dsp_handler(
         self, handler: Callable[[str, bool], Awaitable[LiveDspAnswer | None]]

@@ -122,6 +122,7 @@ from music_assistant.providers.sonos.const import (
     SOURCE_SPOTIFY,
     SOURCE_TV,
     SURROUND_SOUNDBAR_MODEL_IDS,
+    SURROUND_SOUNDBAR_MODELS,
     UNSUPPORTED_MODELS_NATIVE_ANNOUNCEMENTS,
     UPCOMING_ITEMS,
     UPNP_PORT,
@@ -435,12 +436,21 @@ class SonosPlayer(PlayerProtocol):
             ),
             PlayableFormat(ContentType.MP3, sample_rates, (16,)),
         ]
-        if self._attr_device_info.model_id in SURROUND_SOUNDBAR_MODEL_IDS:
+        if (
+            self._attr_device_info.model in SURROUND_SOUNDBAR_MODELS
+            or self._attr_device_info.model_id in SURROUND_SOUNDBAR_MODEL_IDS
+        ):
             # The only codec a soundbar plays 5.1 in: it plays the front pair alone of FLAC, and
             # ALAC silently. Listed behind MP3, which stays the codec of the compressed level.
+            # Each of these models decodes the Dolby Atmos layer this codec can carry.
             formats.append(
                 PlayableFormat(
-                    ContentType.EAC3, (48000,), (16, 24), (Delivery.HLS,), channels=(2, 6)
+                    ContentType.EAC3,
+                    (48000,),
+                    (16, 24),
+                    (Delivery.HLS,),
+                    channels=(2, 6),
+                    passthrough=True,
                 )
             )
         return formats

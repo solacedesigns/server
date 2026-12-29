@@ -63,7 +63,7 @@ from music_assistant.constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
 
     from music_assistant_models.config_entries import (
         ConfigActionResult,
@@ -231,7 +231,9 @@ class PlayableFormat:
     stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1. A layout that is listed
     only in a codec that no playback quality level picks is played for the items with more
     than two channels alone (see `ItemDelivery.multi_channel_codec`). Dolby Digital Plus goes
-    out as HLS at 48 kHz only.
+    out as HLS at 48 kHz only. Passthrough says that the player also decodes what a local
+    file in the codec carries beyond its channels, such as Dolby Atmos, so the user can choose
+    to have such a file passed through (see `ItemDelivery.passes_through`).
     """
 
     codec: ContentType
@@ -239,6 +241,7 @@ class PlayableFormat:
     bit_depths: tuple[int, ...]
     deliveries: tuple[Delivery, ...] = ()
     channels: tuple[int, ...] = (2,)
+    passthrough: bool = False
 
 
 def playable_formats_for(
@@ -756,7 +759,9 @@ class PlayerProtocol(ABC):
         """
         return False
 
-    def pull_channel_count(self, source_channels: int | None) -> int | None:
+    def pull_channel_count(
+        self, source_channels: int | None, joining: Sequence[PlayerProtocol] = ()
+    ) -> int | None:
         """
         Return the channel count this protocol pulls the audio of a source in, or None.
 
@@ -769,6 +774,7 @@ class PlayerProtocol(ABC):
 
         :param source_channels: Channel count of the source, None for the most channels the
             protocol pulls any source in.
+        :param joining: Protocols that are to join the group of this one before it plays.
         """
         return None
 
@@ -1017,6 +1023,16 @@ class PlayerProtocol(ABC):
         or the state is (currently) unknown, this property may return None.
         """
         return self._attr_volume_muted
+
+    @property
+    def can_glide_volume(self) -> bool:
+        """
+        Return if the volume can glide to a new level right now.
+
+        Only consulted for a player that supports PlayerFeature.SMOOTH_VOLUME. Override this
+        for one that takes a quick series of levels only some of the time.
+        """
+        return True
 
     @property
     def active_source(self) -> str | None:

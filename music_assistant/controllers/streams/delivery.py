@@ -2,8 +2,8 @@
 How a queue item goes out to a player: as a file, an HLS stream or a stream, and in which codec.
 
 What the first request for the audio of an item settles stands for the rest of the playback
-session of its queue, and so do whether the source of an item counts as lossy and the codec
-an item with more than two channels goes out in.
+session of its queue, and so do whether the source of an item counts as lossy, the codec
+an item with more than two channels goes out in and whether an item is passed through.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import MULTI_CHANNEL_LAYOUTS
+from music_assistant.controllers.streams.audio import overlay_active
 from music_assistant.controllers.streams.constants import LOSSY_SOURCE_CODECS
 from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
@@ -29,6 +30,7 @@ from music_assistant.controllers.streams.file_stream import (
 )
 from music_assistant.controllers.streams.hls_stream import HLS_CODECS
 from music_assistant.controllers.streams.kept_streams import MAX_KEPT_MIXES_PER_PLAYER
+from music_assistant.controllers.streams.passthrough import selected_passthrough_formats
 from music_assistant.controllers.streams.source_length import (
     source_length_is_known,
     source_length_is_pending,
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.controllers.streams.controller import StreamsController
+    from music_assistant.controllers.streams.passthrough import PassthroughFile
     from music_assistant.models.player_protocol import PlayerProtocol
 
 
@@ -64,9 +67,11 @@ class ItemDelivery:
         self.mass = streams.mass
         # Per queue, the session and what it decided once for its items: whether the
         # source of an item counts as lossy, the codec an item with more than two channels
-        # goes out in (None for the codec it is streamed in otherwise), and how an item goes out
+        # goes out in (None for the codec it is streamed in otherwise), whether an item is
+        # passed through, and how an item goes out
         self._lossy_sources: dict[str, tuple[str | None, dict[str, bool]]] = {}
         self._multi_channel_codecs: dict[str, tuple[str | None, dict[str, ContentType | None]]] = {}
+        self._passthrough_choices: dict[str, tuple[str | None, dict[str, bool]]] = {}
         self._delivery_choices: dict[str, tuple[str | None, dict[str, Delivery]]] = {}
 
     def item_delivery(
@@ -103,14 +108,13 @@ class ItemDelivery:
             return Delivery.STREAM
         if output_codec is None:
             output_codec = self._item_codec(player, queue_item)
-        deliveries = [
-            delivery
-            for delivery in player.deliveries_for(output_codec)
-            if delivery != Delivery.STREAM and output_codec in _DELIVERY_CODECS[delivery]
-        ]
+        deliveries = _deliveries_in_parts(player, output_codec)
         if not deliveries or not (queue := self.mass.player_queues.get(queue_item.queue_id)):
             return Delivery.STREAM
-        if self._plays_again_with_its_mixes(queue, queue_item):
+        # an item that is passed through has no mixes
+        if not self.passes_through(player, queue_item) and self._plays_again_with_its_mixes(
+            queue, queue_item
+        ):
             # asked every time: the item plays again within the session its answer stands for
             choice = Delivery.STREAM
         else:
@@ -274,7 +278,7 @@ class ItemDelivery:
         What the stream details of an item give when it is first asked about in a playback
         session stands for the rest of that session, so the item keeps the codec, and with
         it the stream url, a player got. An item without stream details keeps its codec, and
-        nothing stands.
+        nothing stands. An item that is passed through goes out in its own codec.
 
         :param player: The player that fetches the stream.
         :param codec: The codec the item is streamed in otherwise.
@@ -285,6 +289,11 @@ class ItemDelivery:
         """
         if not queue_id or not queue_item_id:
             return codec
+        queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
+        if queue_item is not None and self.passes_through(player, queue_item):
+            passthrough = self.streams.audio.passthrough_files.get(queue_item.streamdetails)
+            assert passthrough is not None  # for type checking
+            return passthrough.passthrough_format.codec
         if not (layout_codecs := _wider_codecs(player, codec)):
             return codec
         queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
@@ -297,7 +306,6 @@ class ItemDelivery:
         )
         if queue_item_id in known:
             return known[queue_item_id] or codec
-        queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
         if queue_item is None or (streamdetails := queue_item.streamdetails) is None:
             return codec
         audio = self.streams.audio
@@ -317,6 +325,37 @@ class ItemDelivery:
             )
         known[queue_item_id] = chosen
         return chosen or codec
+
+    def passes_through(self, player: PlayerProtocol, queue_item: QueueItem) -> bool:
+        """
+        Return whether a queue item is passed through to a player.
+
+        That is a local file in a format the player decodes itself and its setting asks for
+        (see `PassthroughFiles.identify`), when the player plays alone and gets each item as an
+        HLS stream with its length, at normal speed and without an audio overlay or a fade from
+        the item before. Its audio is then never decoded here: it has no crossfade, no DSP and
+        no volume normalization. The first answer in a playback session stands for the rest of
+        that session, apart from a player that gets company: a player that shares its stream
+        with others gets no item passed through.
+
+        :param player: The player that fetches the stream.
+        :param queue_item: The queue item the stream carries.
+        """
+        if (
+            passthrough := self.streams.audio.passthrough_files.get(queue_item.streamdetails)
+        ) is None:
+            return False
+        if (queue_data := self.mass.player_queues.queue_data_or_none(queue_item.queue_id)) is None:
+            return False
+        session_id = queue_data.session_id
+        known = _session_choices(
+            self._passthrough_choices, queue_item.queue_id, session_id, session_id
+        )
+        if (plays := known.get(queue_item.queue_item_id)) is None:
+            plays = known[queue_item.queue_item_id] = self._can_pass_through(
+                player, queue_data.queue, queue_item, passthrough
+            )
+        return plays and self._takes_channels_of(player, passthrough)
 
     def hls_codec(
         self, player: PlayerProtocol, queue_item: QueueItem, url_codec: ContentType
@@ -398,6 +437,47 @@ class ItemDelivery:
             queue_item.queue_id,
             queue_item.queue_item_id,
             None,
+        )
+
+    def _can_pass_through(
+        self,
+        player: PlayerProtocol,
+        queue: PlayerQueue,
+        queue_item: QueueItem,
+        passthrough: PassthroughFile,
+    ) -> bool:
+        """
+        Return whether a queue item can be passed through to a player as things are now.
+
+        :param player: The player that fetches the stream.
+        :param queue: The queue the item plays on.
+        :param queue_item: The queue item the stream carries.
+        :param passthrough: The file of the item.
+        """
+        audio = self.streams.audio
+        return (
+            passthrough.passthrough_format in selected_passthrough_formats(audio, player)
+            and self._takes_channels_of(player, passthrough)
+            and not player.flow_mode
+            and not overlay_active(queue)
+            and not audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
+            and Delivery.HLS in player.deliveries_for(passthrough.passthrough_format.codec)
+            and self._can_be_served_in_parts(
+                player, queue, queue_item, at_request=True, delivery=Delivery.HLS
+            )
+        )
+
+    def _takes_channels_of(self, player: PlayerProtocol, passthrough: PassthroughFile) -> bool:
+        """
+        Return whether the stream of a player has the channels of a file at this moment.
+
+        :param player: The player that fetches the stream.
+        :param passthrough: The file.
+        """
+        passthrough_format = passthrough.passthrough_format
+        return (
+            self.streams.audio.stream_channel_count(player, passthrough_format.codec)
+            == passthrough_format.channels
         )
 
     def _can_deliver(
@@ -574,6 +654,36 @@ def item_stream_mix_refusal(player: PlayerProtocol) -> str | None:
     if not player.mixes_item_boundaries:
         return "does not mix tracks with its playback method"
     return None
+
+
+def multi_channel_codecs(player: PlayerProtocol, codec: ContentType) -> list[ContentType]:
+    """
+    Return the codecs an item with more than two channels can go out in instead of a codec.
+
+    Whether it does depends on the item as well (see `ItemDelivery.multi_channel_codec`).
+
+    :param player: The player.
+    :param codec: The codec the item is streamed in otherwise.
+    """
+    return [
+        layout_codec
+        for layout_codec in _wider_codecs(player, codec)
+        if _deliveries_in_parts(player, layout_codec)
+    ]
+
+
+def _deliveries_in_parts(player: PlayerProtocol, codec: ContentType) -> list[Delivery]:
+    """
+    Return the ways a player can be handed an item in a codec with its length declared.
+
+    :param player: The player.
+    :param codec: The codec.
+    """
+    return [
+        delivery
+        for delivery in player.deliveries_for(codec)
+        if delivery != Delivery.STREAM and codec in _DELIVERY_CODECS[delivery]
+    ]
 
 
 def _wider_codecs(player: PlayerProtocol, codec: ContentType) -> list[ContentType]:
