@@ -1946,6 +1946,21 @@ Sendspin the same way when it starts.
   - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
   - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
 
+### GROUP-116 · A group plays over the output its leader prefers
+
+Living Room is a receiver with an AirPlay receiver and a Sendspin bridge on it, and the user prefers
+the bridge as its output. Kitchen and Office are Sonos speakers with the same two, which can not
+group with Living Room on their own protocol. Downstairs, led by Living Room, plays them all over
+Living Room's Sendspin bridge, as it does when one of the Sonos speakers leads. Without that
+preference it plays over AirPlay, the first output by protocol priority. When Office has no bridge
+and is added after Kitchen joined over the bridge, the group moves to AirPlay and Kitchen follows.
+
+- End-to-end: **possible with** a receiver and two Sonos speakers, each with an AirPlay receiver
+  and a Sendspin bridge.
+- Proven by:
+  - `test_grouping.py::test_a_sync_group_plays_over_the_output_its_leader_prefers`
+  - `test_grouping.py::test_a_group_on_its_leaders_preferred_output_moves_along_for_a_speaker_without_it`
+
 ### GROUP-114 · What players would group on is known without grouping them
 
 Kitchen and Office are Sonos speakers that are not grouped. A provider asks what the two would
@@ -2002,6 +2017,17 @@ synced to Lounge and Garage to nothing, and Lounge plays on through its AirPlay 
 - End-to-end: **possible with** the setup of GROUP-9 with a Sendspin receiver on Lounge's host,
   plus a player that only has Sendspin.
 - Proven by: `test_grouping.py::test_a_protocol_switch_that_would_silence_a_member_is_refused`
+
+### GROUP-117 · A speaker that moves an idle group to another protocol takes its members along
+
+Lounge plays nothing and is grouped with Study and Den over AirPlay. The user adds Garage, which
+can only follow over Sendspin, so the group moves there. Study has a Sendspin receiver too and
+follows onto it; Den has none and leaves the group, with a warning in the log. Lounge's AirPlay
+group is empty afterwards, and a play starts Lounge, Garage and Study over Sendspin.
+
+- End-to-end: **possible with** the setup of GROUP-11, plus a player with both an AirPlay and a
+  Sendspin receiver.
+- Proven by: `test_grouping.py::test_an_idle_group_that_moves_to_another_protocol_takes_its_members_along`
 
 ### GROUP-12 · An AirPlay speaker lets its own members go before it joins another
 
@@ -3268,6 +3294,43 @@ and mute of both go to their own protocol.
 - Proven by:
   - `test_outputs.py::test_a_stopped_leader_lets_go_of_its_output_once_its_group_ended`
   - `test_outputs.py::test_a_member_lets_go_of_the_output_it_played_its_group_on_once_it_left`
+
+### OUTPUT-4 · A player that plays through another player pauses and stops that player
+
+The room Patio plays through the player of an amplifier: its provider passes on what the room is
+told, with the functions the player controller has for that. A pause, a play and a stop of Patio
+each reach the amplifier once, and both players show paused, playing and idle after them. An
+amplifier that can not pause is stopped once for a pause: both show idle, and a play of Patio
+starts its track on the amplifier again. A pause or a stop that is passed on to an amplifier that
+is switched off does nothing, and is no error. The two can be stopped at the same time.
+
+During an announcement on the amplifier a pause of Patio is refused, and the track of Patio plays on
+after it. A stop of Patio or of the amplifier comes after an announcement on either of the two, or on
+an idle group with the amplifier, and the track does not play on. Announcements to both at once play
+after each other, and the track plays on after them.
+
+- End-to-end: **possible with** a community provider whose players play through another player,
+  such as Audioflow, and its device.
+- Proven by:
+  - `test_through_another_player.py::test_a_room_pauses_and_stops_the_amplifier_it_plays_through`
+  - `test_through_another_player.py::test_a_pause_of_a_room_stops_an_amplifier_that_can_not_pause`
+  - `test_through_another_player.py::test_a_room_whose_amplifier_is_switched_off_has_nothing_to_stop`
+  - `test_through_another_player.py::test_a_room_and_its_amplifier_can_be_stopped_at_the_same_time`
+  - `test_through_another_player.py::test_a_pause_of_a_room_is_refused_while_its_amplifier_makes_an_announcement`
+  - `test_through_another_player.py::test_a_stop_of_a_room_or_its_amplifier_comes_after_an_announcement_on_either`
+  - `test_through_another_player.py::test_a_stop_of_a_room_comes_after_an_announcement_to_a_group_with_its_amplifier`
+  - `test_through_another_player.py::test_a_stop_of_an_amplifier_comes_after_an_announcement_to_its_group`
+  - `test_through_another_player.py::test_announcements_to_a_room_and_its_amplifier_play_after_each_other`
+
+### OUTPUT-5 · A player leaves the player it played through alone once that joined a group
+
+Patio plays through the player of an amplifier, which then plays along with the Living speaker,
+or in a sync group or a universal group. A pause or a stop of Patio reaches neither the amplifier
+nor Living: the group plays on, and Patio shows idle.
+
+- End-to-end: **possible with** a community provider whose players play through another player,
+  such as Audioflow, and its device, and a speaker that can group with that other player.
+- Proven by: `test_through_another_player.py::test_a_room_leaves_an_amplifier_that_joined_a_group_alone`
 
 ## Volume
 
