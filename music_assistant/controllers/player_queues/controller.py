@@ -446,9 +446,7 @@ class PlayerQueuesController(
         Return the per-queue config entries.
 
         The autoplay_mode select disables the 'similar' option when no provider can supply
-        similar tracks. The crossfade_mode select's options and default depend on whether smart
-        fades are available: the smart option is disabled (shown but not selectable) and the
-        default falls back to standard crossfade when smart fades can't be used on this server.
+        similar tracks.
 
         :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
             Only populated when serving the entries to the UI; the parse path can omit it.
@@ -2187,6 +2185,15 @@ class PlayerQueuesController(
             self.update_items(queue_id, self._queue_data[queue_id].items)
         if next_item is None:
             raise QueueEmpty("No more (playable) tracks left in the queue.")
+
+        if (
+            next_item.streamdetails is not None
+            and (protocol := self.get_playback_protocol(queue_id)) is not None
+            and (start := self.mass.streams.start_after_fade(protocol, next_item)) is not None
+        ):
+            # a player that fetches ahead has the item already, with a part of it in the end of
+            # the item before
+            next_item.streamdetails.seek_position = start
 
         # carry playback_speed forward across consecutive audiobook/podcast items
         current_item = self.get_item(queue_id, current_item_id)

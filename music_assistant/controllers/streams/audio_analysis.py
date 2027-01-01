@@ -43,6 +43,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST,
     AnalysisSpeed,
 )
+from music_assistant.controllers.streams.analysis_workers import AnalysisWorkerPool
 from music_assistant.controllers.streams.audio_analysis_codec import (
     decode,
     decode_extra_data,
@@ -149,6 +150,8 @@ _SKIP_PROVIDER_LOUDNESS_FILTER = (
 )
 # Item ids per audio-metadata lookup query, well below SQLite's bound-variable limit.
 _AUDIO_METADATA_BATCH_SIZE = 500
+# Analysis ids per query when only some of the stored rows are read, below the same limit.
+_ANALYSIS_ROWS_BATCH_SIZE = 500
 # Items a provider or media type estimate of the loudness needs in its sample.
 RELATED_LOUDNESS_MIN_MEASUREMENTS = 20
 # Joined analysis rows the estimate from related items reads at most (up to two per item).
@@ -486,6 +489,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._live_sources: dict[str, _LiveSourceAnalysis] = {}
         # Radio sessions by station uri, from their start until their last buffer ends.
         self._radio_analyses: dict[str, _RadioAnalysis] = {}
+        # The paired analysis workers: a provider that takes the analysis audio runs a
+        # session on a free link of one instead of on this server.
+        self.worker_pool = AnalysisWorkerPool(self.mass)
 
     def setup(self) -> None:
         """Register the nightly background scan task."""
@@ -502,6 +508,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     async def close(self) -> None:
         """Drain in-flight sessions and chunk workers on shutdown."""
         try:
+            self.worker_pool.close()
             tasks = list(self._workers.values())
             self._workers.clear()
             if self._idle_unload_task is not None:
@@ -1009,6 +1016,20 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                         },
                     )
 
+    async def delete_supplied_loudness(self, provider_key: str) -> None:
+        """
+        Delete the loudness a music provider supplied for its items, that of their album included.
+
+        Their measured loudness and all other analysis are kept.
+
+        :param provider_key: Stored music-provider key (domain or instance_id). The instances
+            of a streaming provider share their analysis under its domain.
+        """
+        await self.database.delete(
+            AA_TABLE_ANALYSIS,
+            {"provider": provider_key, "aa_provider_domain": PROVIDER_LOUDNESS_DOMAIN},
+        )
+
     async def get_audio_analysis(
         self,
         item_id: str,
@@ -1498,10 +1519,56 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
         )
 
+    async def get_audio_analysis_count_and_latest_id(
+        self,
+        aa_provider_domain: str,
+        media_type: MediaType = MediaType.TRACK,
+    ) -> tuple[int, int]:
+        """
+        Return the number of stored analyses and the id of the most recently stored one.
+
+        The id is 0 when there are none. It changes with every analysis that is stored, also
+        when that replaces an older one of the same item and the number stays the same.
+
+        :param aa_provider_domain: Domain of the AA provider whose rows to look at.
+        :param media_type: The media type to filter rows by.
+        """
+        self._require_database()
+        rows = await self.database.get_rows_from_query(
+            f"SELECT COUNT(*) AS row_count, MAX(id) AS latest_id FROM {AA_TABLE_ANALYSIS} "
+            f"WHERE aa_provider_domain = :aa_provider_domain AND media_type = :media_type",
+            {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
+            limit=1,
+        )
+        return int(rows[0]["row_count"]), int(rows[0]["latest_id"] or 0)
+
+    async def iter_audio_analysis_ids(
+        self,
+        aa_provider_domain: str,
+        media_type: MediaType = MediaType.TRACK,
+    ) -> AsyncGenerator[tuple[str, str, int]]:
+        """
+        Yield (item_id, provider, id) of every stored analysis, without reading the analysis.
+
+        An analysis that replaces an older one of the same item has a new id.
+
+        :param aa_provider_domain: Domain of the AA provider whose rows to yield.
+        :param media_type: The media type to filter rows by.
+        """
+        self._require_database()
+        async for row in self.database.iter_rows_from_query(
+            f"SELECT item_id, provider, id FROM {AA_TABLE_ANALYSIS} "
+            f"WHERE aa_provider_domain = :aa_provider_domain AND media_type = :media_type",
+            {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
+        ):
+            yield row["item_id"], row["provider"], row["id"]
+
     async def iter_audio_analysis_rows(
         self,
         aa_provider_domain: str,
         media_type: MediaType = MediaType.TRACK,
+        *,
+        analysis_ids: Collection[int] | None = None,
     ) -> AsyncGenerator[Mapping[str, Any]]:
         """
         Stream audio_analysis rows for a given aa_provider_domain.
@@ -1511,6 +1578,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         :param aa_provider_domain: Domain of the AA provider whose rows to yield.
         :param media_type: The media type to filter rows by.
+        :param analysis_ids: Yield only the rows with these ids (see
+            :meth:`iter_audio_analysis_ids`). None yields them all.
         """
         self._require_database()
         # fetch the header as blob: the sqlite driver raises OperationalError on corrupt
@@ -1521,11 +1590,16 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             f"FROM {AA_TABLE_ANALYSIS} "
             f"WHERE aa_provider_domain = :aa_provider_domain AND media_type = :media_type"
         )
-        async for row in self.database.iter_rows_from_query(
-            query,
-            {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value},
-        ):
-            yield row
+        params = {"aa_provider_domain": aa_provider_domain, "media_type": media_type.value}
+        if analysis_ids is None:
+            async for row in self.database.iter_rows_from_query(query, params):
+                yield row
+            return
+        for batch in batched(analysis_ids, _ANALYSIS_ROWS_BATCH_SIZE, strict=False):
+            async for row in self.database.iter_rows_from_query(
+                f"{query} AND id IN :batch", {**params, "batch": batch}
+            ):
+                yield row
 
     async def iter_merged_audio_analysis_rows(
         self,
@@ -1716,7 +1790,11 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     async def _run_background_scan(self) -> None:
         """Run the scan as decode-once-fan-out streaming over candidate tracks."""
-        providers = [p for p in self.providers if MediaType.TRACK in p.media_types]
+        # the scan does not wait for a free analysis worker: for a provider that does not analyse
+        # here it would skip every track no worker is free for at that moment, so it is left out
+        providers = [
+            p for p in self.providers if MediaType.TRACK in p.media_types and p.analyses_locally
+        ]
         if not providers:
             return
 
@@ -2170,22 +2248,29 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             # emptied, the format string is made again for two channels
             audio_format = dataclasses.replace(audio_format, channels=2, output_format_str="")
         provider_ids: set[str] = set()
-        for provider in providers:
-            if not self._is_offered(provider, streamdetails, source):
-                continue
-            try:
-                if await provider.start_analysis(
-                    session_id=session_key,
-                    streamdetails=streamdetails,
-                    audio_format=audio_format,
-                ):
-                    provider_ids.add(provider.instance_id)
-            except Exception as err:  # noqa: BLE001 - see the comment below
-                # provider.start_analysis is provider-implemented; skip the one that
-                # fails to start and keep the rest of the session going.
-                self.logger.warning(
-                    "Failed to start analysis on provider %s: %s", provider.name, err
-                )
+        try:
+            for provider in providers:
+                if not self._is_offered(provider, streamdetails, source):
+                    continue
+                try:
+                    if await provider.start_analysis(
+                        session_id=session_key,
+                        streamdetails=streamdetails,
+                        audio_format=audio_format,
+                    ):
+                        provider_ids.add(provider.instance_id)
+                except Exception as err:  # noqa: BLE001 - see the comment below
+                    # provider.start_analysis is provider-implemented; skip the one that
+                    # fails to start and keep the rest of the session going.
+                    self.logger.warning(
+                        "Failed to start analysis on provider %s: %s", provider.name, err
+                    )
+        except asyncio.CancelledError:
+            # the session is not tracked yet, so nothing else ends it on those that accepted
+            for provider in providers:
+                if provider.instance_id in provider_ids:
+                    self.mass.create_task(provider.cancel(session_key))
+            raise
         return provider_ids
 
     @staticmethod

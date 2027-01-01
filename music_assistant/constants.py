@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 149
+API_SCHEMA_VERSION: Final[int] = 150
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -296,6 +296,7 @@ CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
+CONF_SMART_CROSSFADE_STYLE: Final[str] = "smart_crossfade_style"
 CONF_SOCKS_URL: Final[str] = "socks_url"
 CONF_USE_SSL: Final[str] = "use_ssl"
 CONF_VERIFY_SSL: Final[str] = "verify_ssl"
@@ -339,6 +340,7 @@ DEFAULT_BACKGROUND_SCAN_CONCURRENCY: Final[int] = _default_background_scan_concu
 # common db tables
 DB_TABLE_MEDIA_PROGRESS: Final[str] = "media_progress"
 DB_TABLE_PLAY_HISTORY: Final[str] = "play_history"
+DB_TABLE_LISTENING_SESSIONS: Final[str] = "listening_sessions"
 DB_TABLE_LEGACY_PLAYLOG: Final[str] = "playlog"
 DB_TABLE_ARTISTS: Final[str] = "artists"
 DB_TABLE_ALBUMS: Final[str] = "albums"
@@ -510,6 +512,15 @@ class PlaybackMethod(StrEnum):
     PLAYER_QUEUE = "player_queue"
     # the whole queue as one stream (flow mode)
     CONTINUOUS = "continuous"
+
+
+class SmartCrossfadeStyle(StrEnum):
+    """How smart crossfade mixes two tracks, the value of the smart crossfade style setting."""
+
+    # the transition that suits both tracks, planned from their analysis
+    AUTOMATIC = "automatic"
+    # the next track starts where the playing one winds down
+    RADIO = "radio"
 
 
 class IcyMetadata(StrEnum):
